@@ -21,7 +21,8 @@ import {
   HelpCircle,
   Lock,
   Tag,
-  ScanText
+  ScanText,
+  Download
 } from 'lucide-react';
 import ExecutiveSummaryView from '@/components/ExecutiveSummaryView';
 import FormattedMessage from '@/components/FormattedMessage';
@@ -204,6 +205,21 @@ export default function DocumentDetail() {
     setTimeout(() => setCopied(false), 2000);
   };
 
+  const handleExportDoc = async (format: 'pdf' | 'docx' | 'xlsx') => {
+    if (!doc) return;
+    try {
+      const blob = await api.exportDocumentReport(doc.id, format);
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `document_${doc.id.slice(0, 8)}.${format}`;
+      a.click();
+      URL.revokeObjectURL(url);
+    } catch (err: any) {
+      alert(err.message || `Failed to export document as ${format.toUpperCase()}`);
+    }
+  };
+
   if (loading) {
     return (
       <div style={{ padding: 40, display: 'flex', alignItems: 'center', justifyContent: 'center', height: '80vh' }}>
@@ -307,10 +323,23 @@ export default function DocumentDetail() {
             </button>
           )}
           {docIsReady && doc.summary && (
-            <button onClick={handleCopySummary} className="btn-secondary" style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12 }}>
-              {copied ? <Check size={14} color="#10b981" /> : <Copy size={14} />}
-              {copied ? 'Copied!' : 'Copy Summary'}
-            </button>
+            <>
+              <button onClick={handleCopySummary} className="btn-secondary" style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12 }}>
+                {copied ? <Check size={14} color="#10b981" /> : <Copy size={14} />}
+                {copied ? 'Copied!' : 'Copy Summary'}
+              </button>
+              {(['pdf', 'docx', 'xlsx'] as const).map(fmt => (
+                <button
+                  key={fmt}
+                  onClick={() => handleExportDoc(fmt)}
+                  className="btn-secondary"
+                  style={{ display: 'flex', alignItems: 'center', gap: 5, fontSize: 11.5 }}
+                  title={`Export Document Summary as ${fmt.toUpperCase()}`}
+                >
+                  <Download size={13} /> {fmt === 'docx' ? 'Word' : fmt === 'xlsx' ? 'Excel' : 'PDF'}
+                </button>
+              ))}
+            </>
           )}
           <button
             onClick={handleDeleteDoc}

@@ -3,7 +3,7 @@
 import { useState, useEffect } from 'react';
 import Link from 'next/link';
 import { usePathname, useRouter } from 'next/navigation';
-import { LayoutDashboard, FileText, Video, Bot, Users, LogOut, ShieldCheck, Crown, Building2, ScrollText } from 'lucide-react';
+import { LayoutDashboard, FileText, Video, Bot, Users, LogOut, ShieldCheck, Crown, Building2, ScrollText, FileSpreadsheet } from 'lucide-react';
 import api, { getAuthToken } from '@/lib/api';
 
 const ROLE_INFO: Record<string, { label: string; color: string; bg: string; icon: any }> = {
@@ -51,6 +51,7 @@ export default function Sidebar() {
     { name: 'Documents', href: '/documents', icon: FileText },
     { name: 'Meetings', href: '/meetings', icon: Video },
     { name: 'AI Assistant', href: '/assistant', icon: Bot },
+    { name: 'Reports Center', href: '/reports', icon: FileSpreadsheet },
     ...(isAdmin ? [
       { name: 'Users & RBAC', href: '/users', icon: Users },
       { name: 'Audit Trails', href: '/audit-logs', icon: ScrollText },

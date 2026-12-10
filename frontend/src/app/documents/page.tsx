@@ -7,7 +7,7 @@ import {
   AlertCircle, RefreshCw, MessageSquare, Send, X, Trash2,
   Copy, Check, Globe, Sparkles, HelpCircle, Layers, FileCode,
   PanelLeftClose, PanelLeft, Columns, BookOpen, BarChart3,
-  Search, Tag, Lock, ScanText, Filter
+  Search, Tag, Lock, ScanText, Filter, Download
 } from 'lucide-react';
 import ExecutiveSummaryView from '@/components/ExecutiveSummaryView';
 import RAGEvaluationView from '@/components/RAGEvaluationView';
@@ -334,6 +334,21 @@ export default function DocumentsPage() {
     navigator.clipboard.writeText(selectedDoc.summary);
     setCopied(true);
     setTimeout(() => setCopied(false), 2000);
+  };
+
+  const handleExportDoc = async (format: 'pdf' | 'docx' | 'xlsx') => {
+    if (!selectedDoc) return;
+    try {
+      const blob = await api.exportDocumentReport(selectedDoc.id, format);
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `document_${selectedDoc.id.slice(0, 8)}.${format}`;
+      a.click();
+      URL.revokeObjectURL(url);
+    } catch (err: any) {
+      alert(err.message || `Failed to export document as ${format.toUpperCase()}`);
+    }
   };
 
   const isReady = selectedDoc?.status?.toLowerCase() === 'ready';
@@ -835,14 +850,27 @@ export default function DocumentsPage() {
                   </button>
                 )}
                 {isReady && selectedDoc.summary && (
-                  <button 
-                    onClick={handleCopySummary} 
-                    className="btn-secondary" 
-                    style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, padding: '6px 12px' }}
-                  >
-                    {copied ? <Check size={13} color="#10b981" /> : <Copy size={13} />}
-                    {copied ? 'Copied!' : 'Copy Summary'}
-                  </button>
+                  <>
+                    <button 
+                      onClick={handleCopySummary} 
+                      className="btn-secondary" 
+                      style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, padding: '6px 12px' }}
+                    >
+                      {copied ? <Check size={13} color="#10b981" /> : <Copy size={13} />}
+                      {copied ? 'Copied!' : 'Copy Summary'}
+                    </button>
+                    {(['pdf', 'docx', 'xlsx'] as const).map(fmt => (
+                      <button
+                        key={fmt}
+                        onClick={() => handleExportDoc(fmt)}
+                        className="btn-secondary"
+                        style={{ display: 'flex', alignItems: 'center', gap: 5, fontSize: 11.5, padding: '6px 10px' }}
+                        title={`Export Document Summary as ${fmt.toUpperCase()}`}
+                      >
+                        <Download size={12} /> {fmt === 'docx' ? 'Word' : fmt === 'xlsx' ? 'Excel' : 'PDF'}
+                      </button>
+                    ))}
+                  </>
                 )}
                 {!isReadOnly && (
                   <button

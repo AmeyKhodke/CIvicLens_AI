@@ -52,7 +52,7 @@ export default function MeetingDetail() {
 
   // Live Recording & Chunked Transcription State
   const [showLiveStudio, setShowLiveStudio] = useState(false);
-  const [captureSource, setCaptureSource] = useState<'mic' | 'tab'>('mic');
+  const [captureSource, setCaptureSource] = useState<'mic' | 'tab_mic' | 'tab'>('mic');
   const [micDevices, setMicDevices] = useState<MediaDeviceInfo[]>([]);
   const [selectedMicId, setSelectedMicId] = useState<string>('');
   const [isRecording, setIsRecording] = useState(false);
@@ -62,6 +62,7 @@ export default function MeetingDetail() {
   const [silenceWarning, setSilenceWarning] = useState(false);
   const [transcribingChunks, setTranscribingChunks] = useState(0);
   const [liveError, setLiveError] = useState<string | null>(null);
+  const [captureNotice, setCaptureNotice] = useState<string | null>(null);
   const [activeSpeakerLabel, setActiveSpeakerLabel] = useState('SPEAKER_00');
   const [activeSpeakerName, setActiveSpeakerName] = useState('Speaker 1');
   const [finalizingLive, setFinalizingLive] = useState(false);
@@ -72,9 +73,12 @@ export default function MeetingDetail() {
 
   // MediaRecorder & Stream refs
   const mediaStreamRef = useRef<MediaStream | null>(null);
+  const micStreamRef = useRef<MediaStream | null>(null);
   const displayStreamRef = useRef<MediaStream | null>(null);
   const silentSecondsRef = useRef(0);
   const audioLevelRef = useRef(0);
+  const chunkPeakLevelRef = useRef(0);
+  const chunkActiveFramesRef = useRef(0);
   const masterRecorderRef = useRef<MediaRecorder | null>(null);
   const masterChunksRef = useRef<Blob[]>([]);
   const chunkRecorderRef = useRef<MediaRecorder | null>(null);
@@ -82,6 +86,7 @@ export default function MeetingDetail() {
   const elapsedIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const levelRafRef = useRef<number | null>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
+  const mixCtxRef = useRef<AudioContext | null>(null);
   const recordingActiveRef = useRef(false);
   const pausedRef = useRef(false);
   const elapsedRef = useRef(0);
@@ -163,7 +168,7 @@ export default function MeetingDetail() {
       .catch(() => {});
   }, [showLiveStudio]);
 
-  const handleLoadAudioRecording = async () => {
+  const handleLoadAudioRecording = async (silent: boolean = false) => {
     setLoadingAudio(true);
     try {
       const blob = await api.fetchMeetingAudio(meetingId);
@@ -171,7 +176,9 @@ export default function MeetingDetail() {
       const url = URL.createObjectURL(blob);
       setAudioUrl(url);
     } catch (err: any) {
-      alert(err.message || 'Could not load audio recording');
+      if (!silent) {
+        alert(err.message || 'Could not load audio recording');
+      }
     } finally {
       setLoadingAudio(false);
     }
@@ -201,6 +208,10 @@ export default function MeetingDetail() {
       mediaStreamRef.current.getTracks().forEach(t => t.stop());
       mediaStreamRef.current = null;
     }
+    if (micStreamRef.current) {
+      micStreamRef.current.getTracks().forEach(t => t.stop());
+      micStreamRef.current = null;
+    }
     if (displayStreamRef.current) {
       displayStreamRef.current.getTracks().forEach(t => t.stop());
       displayStreamRef.current = null;
@@ -208,6 +219,10 @@ export default function MeetingDetail() {
     if (audioCtxRef.current) {
       audioCtxRef.current.close().catch(() => {});
       audioCtxRef.current = null;
+    }
+    if (mixCtxRef.current) {
+      mixCtxRef.current.close().catch(() => {});
+      mixCtxRef.current = null;
     }
   };
 
@@ -269,7 +284,7 @@ export default function MeetingDetail() {
 
       // Automatically fetch recording stream for playback if audio exists
       if (meetingData?.original_filename) {
-        handleLoadAudioRecording();
+        handleLoadAudioRecording(true);
       } else if (audioUrl) {
         URL.revokeObjectURL(audioUrl);
         setAudioUrl(null);
@@ -295,6 +310,24 @@ export default function MeetingDetail() {
     return '';
   };
 
+  const acquireMicStream = async (): Promise<MediaStream> => {
+    try {
+      return await navigator.mediaDevices.getUserMedia({
+        audio: selectedMicId
+          ? { deviceId: { exact: selectedMicId }, echoCancellation: true, noiseSuppression: true, autoGainControl: true }
+          : { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+      });
+    } catch {
+      try {
+        return await navigator.mediaDevices.getUserMedia({
+          audio: selectedMicId ? { deviceId: { exact: selectedMicId } } : true,
+        });
+      } catch {
+        return await navigator.mediaDevices.getUserMedia({ audio: true });
+      }
+    }
+  };
+
   const launchSegmentRecorder = (stream: MediaStream, mimeType: string) => {
     if (!recordingActiveRef.current || pausedRef.current) return;
     try {
@@ -302,6 +335,8 @@ export default function MeetingDetail() {
       const localParts: Blob[] = [];
       const offsetForThisChunk = elapsedRef.current;
       chunkStartOffsetRef.current = offsetForThisChunk;
+      chunkPeakLevelRef.current = 0;
+      chunkActiveFramesRef.current = 0;
 
       rec.ondataavailable = (ev: BlobEvent) => {
         if (ev.data && ev.data.size > 0) {
@@ -313,6 +348,11 @@ export default function MeetingDetail() {
         if (localParts.length === 0) return;
         const chunkBlob = new Blob(localParts, { type: mimeType || 'audio/webm' });
         if (chunkBlob.size < 1024) return;
+
+        // Only skip literal digital-zero flatline chunks; quiet speech goes to Whisper + backend hallucination filter
+        if (chunkPeakLevelRef.current === 0 && chunkActiveFramesRef.current === 0) {
+          return;
+        }
 
         const { name: spkName, label: spkLabel } = activeSpeakerRef.current;
         setTranscribingChunks(c => c + 1);
@@ -349,78 +389,182 @@ export default function MeetingDetail() {
     }
   };
 
+  const calcRmsLevel = (analyser: AnalyserNode, buf: Uint8Array<ArrayBuffer>): number => {
+    analyser.getByteTimeDomainData(buf);
+    let sumSq = 0;
+    for (let i = 0; i < buf.length; i++) {
+      const centered = (buf[i] - 128) / 128;
+      sumSq += centered * centered;
+    }
+    const rms = Math.sqrt(sumSq / buf.length);
+    if (rms < 0.0005) return 0;
+    return Math.min(100, Math.round(Math.pow(rms, 0.55) * 280));
+  };
+
+  const refreshMicDeviceList = async () => {
+    try {
+      if (typeof navigator === 'undefined' || !navigator.mediaDevices?.enumerateDevices) return;
+      const devices = await navigator.mediaDevices.enumerateDevices();
+      const mics = devices.filter(d => d.kind === 'audioinput');
+      setMicDevices(mics);
+    } catch {}
+  };
+
   const handleStartLiveRecording = async () => {
     setLiveError(null);
+    setCaptureNotice(null);
     if (typeof navigator === 'undefined' || !navigator.mediaDevices) {
       setLiveError('Browser MediaDevices API is unavailable. Please use localhost or HTTPS.');
       return;
     }
 
     try {
+      const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
+      const ctx = new AudioCtx();
+      if (ctx.state === 'suspended') {
+        await ctx.resume();
+      }
+      audioCtxRef.current = ctx;
+
+      // Silent 0-gain sink keeps Chromium Web Audio clock actively pulling frames at 48kHz
+      const silentSink = ctx.createGain();
+      silentSink.gain.value = 0;
+      silentSink.connect(ctx.destination);
+
       let rawStream: MediaStream;
-      if (captureSource === 'tab') {
+      let micAnalyser: AnalyserNode | null = null;
+      let tabAnalyser: AnalyserNode | null = null;
+
+      if (captureSource === 'tab' || captureSource === 'tab_mic') {
         const displayStream = await navigator.mediaDevices.getDisplayMedia({
           video: true,
-          audio: true,
-        });
+          audio: {
+            echoCancellation: false,
+            noiseSuppression: false,
+            autoGainControl: false,
+          },
+          selfBrowserSurface: 'exclude',
+          systemAudio: 'include',
+          surfaceSwitching: 'include',
+        } as any);
         const audioTracks = displayStream.getAudioTracks();
         if (audioTracks.length === 0) {
           displayStream.getTracks().forEach(t => t.stop());
-          throw new Error('No audio track detected. Please check "Share tab audio" at the bottom of the browser picker.');
+          throw new Error(
+            'No audio track detected from shared tab/screen. In Chrome/Edge, select a Chrome Tab playing audio and make sure "Also share tab audio" is checked.'
+          );
         }
-        // Keep displayStream alive until recording stops so Chromium does not mute tab audio
         displayStreamRef.current = displayStream;
-        rawStream = new MediaStream(audioTracks);
-      } else {
-        // Progressive fallback: strict constraints -> selected device bare -> default bare { audio: true }
-        try {
-          rawStream = await navigator.mediaDevices.getUserMedia({
-            audio: selectedMicId
-              ? { deviceId: { exact: selectedMicId }, echoCancellation: true, noiseSuppression: true }
-              : { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
-          });
-        } catch {
-          try {
-            rawStream = await navigator.mediaDevices.getUserMedia({
-              audio: selectedMicId ? { deviceId: { exact: selectedMicId } } : true,
-            });
-          } catch {
-            rawStream = await navigator.mediaDevices.getUserMedia({ audio: true });
-          }
+
+        const primaryTrack = displayStream.getVideoTracks()[0] || audioTracks[0];
+        if (primaryTrack) {
+          primaryTrack.onended = () => {
+            if (recordingActiveRef.current) {
+              handleStopLiveRecording();
+            }
+          };
         }
+
+        const tabOnlyStream = new MediaStream(audioTracks);
+
+        if (captureSource === 'tab_mic') {
+          try {
+            const micStream = await acquireMicStream();
+            micStreamRef.current = micStream;
+            await refreshMicDeviceList();
+
+            const destination = ctx.createMediaStreamDestination();
+            const tabSource = ctx.createMediaStreamSource(tabOnlyStream);
+            const micSource = ctx.createMediaStreamSource(micStream);
+
+            tabAnalyser = ctx.createAnalyser();
+            tabAnalyser.fftSize = 1024;
+            micAnalyser = ctx.createAnalyser();
+            micAnalyser.fftSize = 1024;
+
+            tabSource.connect(tabAnalyser);
+            tabSource.connect(destination);
+            tabSource.connect(silentSink);
+
+            micSource.connect(micAnalyser);
+            micSource.connect(destination);
+            micSource.connect(silentSink);
+
+            rawStream = destination.stream;
+            const micLabel = micStream.getAudioTracks()[0]?.label || 'Microphone';
+            setCaptureNotice(`Capturing Tab Audio + ${micLabel}`);
+          } catch {
+            tabAnalyser = ctx.createAnalyser();
+            tabAnalyser.fftSize = 1024;
+            const tabSource = ctx.createMediaStreamSource(tabOnlyStream);
+            tabSource.connect(tabAnalyser);
+            tabSource.connect(silentSink);
+            rawStream = tabOnlyStream;
+            setCaptureNotice('Microphone unavailable — capturing Meeting Tab Audio only');
+          }
+        } else {
+          tabAnalyser = ctx.createAnalyser();
+          tabAnalyser.fftSize = 1024;
+          const tabSource = ctx.createMediaStreamSource(tabOnlyStream);
+          tabSource.connect(tabAnalyser);
+          tabSource.connect(silentSink);
+          rawStream = tabOnlyStream;
+          setCaptureNotice('Capturing Tab Audio Only');
+        }
+      } else {
+        const micStream = await acquireMicStream();
+        micStreamRef.current = micStream;
+        await refreshMicDeviceList();
+        rawStream = micStream;
+
+        micAnalyser = ctx.createAnalyser();
+        micAnalyser.fftSize = 1024;
+        const micSource = ctx.createMediaStreamSource(micStream);
+        micSource.connect(micAnalyser);
+        micSource.connect(silentSink);
+
+        const micLabel = micStream.getAudioTracks()[0]?.label || 'Microphone';
+        setCaptureNotice(`Capturing Microphone: ${micLabel}`);
       }
 
       mediaStreamRef.current = rawStream;
 
-      // Setup live audio level meter
-      try {
-        const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
-        const ctx = new AudioCtx();
-        const analyser = ctx.createAnalyser();
-        analyser.fftSize = 256;
-        const src = ctx.createMediaStreamSource(rawStream);
-        src.connect(analyser);
-        audioCtxRef.current = ctx;
-        const dataArray = new Uint8Array(analyser.frequencyBinCount);
-        const updateMeter = () => {
-          if (!recordingActiveRef.current) return;
-          analyser.getByteFrequencyData(dataArray);
-          const avg = dataArray.reduce((a, b) => a + b, 0) / dataArray.length;
-          const level = Math.min(100, Math.round((avg / 90) * 100));
-          audioLevelRef.current = level;
-          setAudioLevel(level);
-          if (level > 2) {
-            silentSecondsRef.current = 0;
-            setSilenceWarning(false);
-          }
-          levelRafRef.current = requestAnimationFrame(updateMeter);
-        };
+      // Setup single-context RMS level monitor (avoids Chromium dual-AudioContext silence bug)
+      const micBuf = micAnalyser ? new Uint8Array(micAnalyser.fftSize) : null;
+      const tabBuf = tabAnalyser ? new Uint8Array(tabAnalyser.fftSize) : null;
+      const updateMeter = () => {
+        if (!recordingActiveRef.current) return;
+        const micLvl = micAnalyser && micBuf ? calcRmsLevel(micAnalyser, micBuf) : 0;
+        const tabLvl = tabAnalyser && tabBuf ? calcRmsLevel(tabAnalyser, tabBuf) : 0;
+        const level = Math.max(micLvl, tabLvl);
+
+        audioLevelRef.current = level;
+        if (level > chunkPeakLevelRef.current) {
+          chunkPeakLevelRef.current = level;
+        }
+        if (level >= 1) {
+          chunkActiveFramesRef.current += 1;
+          silentSecondsRef.current = 0;
+          setSilenceWarning(false);
+        }
+        setAudioLevel(level);
         levelRafRef.current = requestAnimationFrame(updateMeter);
-      } catch {
-        // Level meter optional
+      };
+
+      // Reset stale hallucination-only transcripts automatically on new recording
+      const hasOnlyPhantomSegments =
+        transcript.length > 0 &&
+        transcript.every(s =>
+          ['you', 'you.', 'thank you', 'thank you.', 'thanks for watching', '...'].includes(
+            (s.text || '').trim().toLowerCase()
+          )
+        );
+      const shouldReset = hasOnlyPhantomSegments;
+      if (shouldReset) {
+        setTranscript([]);
       }
 
-      await api.startLiveRecording(meetingId, false);
+      await api.startLiveRecording(meetingId, shouldReset);
       setMeeting((m: any) => (m ? { ...m, status: 'recording' } : m));
 
       const mimeType = getSupportedMimeType();
@@ -436,20 +580,23 @@ export default function MeetingDetail() {
       pausedRef.current = false;
       silentSecondsRef.current = 0;
       audioLevelRef.current = 0;
+      chunkPeakLevelRef.current = 0;
+      chunkActiveFramesRef.current = 0;
       setSilenceWarning(false);
       setIsRecording(true);
       setIsPaused(false);
       setElapsedSeconds(0);
       elapsedRef.current = 0;
+      levelRafRef.current = requestAnimationFrame(updateMeter);
 
       // Elapsed timer + silence monitor
       elapsedIntervalRef.current = setInterval(() => {
         if (!pausedRef.current && recordingActiveRef.current) {
           elapsedRef.current += 1;
           setElapsedSeconds(elapsedRef.current);
-          if (audioLevelRef.current <= 2) {
+          if (audioLevelRef.current < 1) {
             silentSecondsRef.current += 1;
-            if (silentSecondsRef.current >= 4) {
+            if (silentSecondsRef.current >= 5) {
               setSilenceWarning(true);
             }
           }
@@ -554,18 +701,32 @@ export default function MeetingDetail() {
         mediaStreamRef.current.getTracks().forEach(t => t.stop());
         mediaStreamRef.current = null;
       }
+      if (micStreamRef.current) {
+        micStreamRef.current.getTracks().forEach(t => t.stop());
+        micStreamRef.current = null;
+      }
       if (displayStreamRef.current) {
         displayStreamRef.current.getTracks().forEach(t => t.stop());
         displayStreamRef.current = null;
       }
       setSilenceWarning(false);
+      setCaptureNotice(null);
       if (audioCtxRef.current) {
         audioCtxRef.current.close().catch(() => {});
         audioCtxRef.current = null;
       }
+      if (mixCtxRef.current) {
+        mixCtxRef.current.close().catch(() => {});
+        mixCtxRef.current = null;
+      }
 
-      await api.stopLiveRecording(meetingId, masterBlob, elapsedRef.current);
+      const stopResult = await api.stopLiveRecording(meetingId, masterBlob, elapsedRef.current);
       await loadMeetingData();
+
+      // Auto-generate structured Minutes of Meeting & Action Items right after live capture finishes
+      if ((stopResult?.segments_count ?? 0) > 0) {
+        await handleSummarize('detailed', meeting?.language || 'en');
+      }
     } catch (err: any) {
       setLiveError(err.message || 'Failed to finalize live recording.');
     } finally {
@@ -616,10 +777,11 @@ export default function MeetingDetail() {
     }
   };
 
-  const handleSummarize = async (type: string = 'detailed') => {
+  const handleSummarize = async (type: string = 'detailed', langOverride?: string) => {
     try {
-      const targetLang = meeting?.language || 'en';
+      const targetLang = langOverride || meeting?.language || 'en';
       await api.summarize(meetingId, type, targetLang);
+      setMeeting((m: any) => (m ? { ...m, status: 'summarizing' } : m));
       const poll = setInterval(async () => {
         const m = await api.getMeeting(meetingId);
         setMeeting(m);
@@ -627,7 +789,7 @@ export default function MeetingDetail() {
           clearInterval(poll);
           loadMeetingData();
         }
-      }, 3000);
+      }, 2500);
     } catch (err: any) {
       alert(err.message);
     }
@@ -861,38 +1023,52 @@ export default function MeetingDetail() {
               )}
             </div>
 
-            {/* Source Selector (Mic vs Tab Audio for Zoom/Meet) */}
+            {/* Source Selector (Mic vs Tab + Mic vs Tab Audio Only) */}
             {!isRecording && (
               <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                 <div style={{ display: 'flex', background: 'rgba(255,255,255,0.04)', borderRadius: 8, padding: 2, border: '1px solid rgba(255,255,255,0.08)' }}>
                   <button
                     type="button"
-                    onClick={() => { setCaptureSource('mic'); setLiveError(null); }}
+                    onClick={() => { setCaptureSource('mic'); setLiveError(null); setCaptureNotice(null); }}
                     style={{
                       border: 'none', padding: '5px 10px', borderRadius: 6, fontSize: 11.5, cursor: 'pointer',
                       display: 'flex', alignItems: 'center', gap: 5,
                       background: captureSource === 'mic' ? 'rgba(212,168,67,0.2)' : 'transparent',
                       color: captureSource === 'mic' ? '#f0d078' : '#94a3b8',
                     }}
+                    title="Record directly from your microphone (no Zoom/Meet required)"
                   >
                     <Mic size={13} /> Microphone
                   </button>
                   <button
                     type="button"
-                    onClick={() => { setCaptureSource('tab'); setLiveError(null); }}
+                    onClick={() => { setCaptureSource('tab_mic'); setLiveError(null); setCaptureNotice(null); }}
+                    style={{
+                      border: 'none', padding: '5px 10px', borderRadius: 6, fontSize: 11.5, cursor: 'pointer',
+                      display: 'flex', alignItems: 'center', gap: 5,
+                      background: captureSource === 'tab_mic' ? 'rgba(16,185,129,0.2)' : 'transparent',
+                      color: captureSource === 'tab_mic' ? '#34d399' : '#94a3b8',
+                    }}
+                    title="Capture both an online meeting browser tab (Zoom/Meet/Teams) and your microphone"
+                  >
+                    <Monitor size={13} /> Tab + Mic (Meeting)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => { setCaptureSource('tab'); setLiveError(null); setCaptureNotice(null); }}
                     style={{
                       border: 'none', padding: '5px 10px', borderRadius: 6, fontSize: 11.5, cursor: 'pointer',
                       display: 'flex', alignItems: 'center', gap: 5,
                       background: captureSource === 'tab' ? 'rgba(56,189,248,0.2)' : 'transparent',
                       color: captureSource === 'tab' ? '#38bdf8' : '#94a3b8',
                     }}
-                    title="Capture audio directly from another browser tab (e.g. Google Meet, Zoom Web, MS Teams)"
+                    title="Capture audio only from another browser tab (e.g. YouTube, Meet playback)"
                   >
-                    <Monitor size={13} /> Tab / Online Meeting Audio
+                    <Volume2 size={13} /> Tab Audio Only
                   </button>
                 </div>
 
-                {captureSource === 'mic' && micDevices.length > 0 && (
+                {(captureSource === 'mic' || captureSource === 'tab_mic') && micDevices.length > 0 && (
                   <select
                     value={selectedMicId}
                     onChange={e => setSelectedMicId(e.target.value)}
@@ -997,9 +1173,21 @@ export default function MeetingDetail() {
             )}
           </div>
 
+          {(captureSource === 'tab' || captureSource === 'tab_mic') && !isRecording && (
+            <div style={{ width: '100%', fontSize: 11.5, color: '#94a3b8', paddingTop: 2 }}>
+              ℹ️ Tip: Click <strong>Start Live Capture</strong>, choose the <strong>Chrome Tab</strong> playing your meeting/audio (Zoom, Google Meet, YouTube), and keep <strong>&ldquo;Also share tab audio&rdquo;</strong> checked. For live in-person speech without another app, switch to <strong>Microphone</strong>.
+            </div>
+          )}
+
+          {captureNotice && isRecording && (
+            <div style={{ width: '100%', fontSize: 11.5, color: '#34d399', paddingTop: 2 }}>
+              ✓ {captureNotice}
+            </div>
+          )}
+
           {silenceWarning && isRecording && !isPaused && (
             <div style={{ width: '100%', fontSize: 12, color: '#fbbf24', paddingTop: 4 }}>
-              ⚠️ No audio signal detected — verify your microphone is unmuted/active or that the shared meeting tab is playing sound.
+              ⚠️ No audio signal detected — verify your microphone is unmuted/active or that the shared meeting tab is actively playing sound. Silent intervals are skipped automatically to prevent phantom text.
             </div>
           )}
 
@@ -1055,7 +1243,7 @@ export default function MeetingDetail() {
             {meeting.original_filename && !isRecording && (
               <button
                 type="button"
-                onClick={handleLoadAudioRecording}
+                onClick={() => handleLoadAudioRecording(false)}
                 disabled={loadingAudio}
                 className="btn-secondary"
                 style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 11.5, padding: '4px 10px' }}
@@ -1464,6 +1652,7 @@ export default function MeetingDetail() {
                   {[
                     { format: 'pdf', icon: '📄', label: 'PDF Report', desc: 'Official formatted MoM' },
                     { format: 'docx', icon: '📃', label: 'Word Document', desc: 'Editable before distribution' },
+                    { format: 'xlsx', icon: '📊', label: 'Excel Workbook', desc: 'Structured summary & action items' },
                     { format: 'json', icon: '{ }', label: 'JSON Data', desc: 'For system integration' },
                     { format: 'text', icon: '📋', label: 'Plain Text', desc: 'WhatsApp/Telegram ready' },
                   ].map(exp => (

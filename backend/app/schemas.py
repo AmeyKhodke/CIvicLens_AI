@@ -335,5 +335,93 @@ class AuditLogListResponse(BaseModel):
     available_resource_types: List[str] = Field(default_factory=list)
 
 
+# ── Governance Complaints & Schemes (for Reporting & Tracking) ──
+
+class ComplaintCreate(BaseModel):
+    citizen_name: str
+    contact: str = ""
+    ward_or_location: str = ""
+    department: str = "General Administration"
+    category: str = "Public Service"
+    title: str
+    description: str = ""
+    priority: str = "medium"
+    assigned_to: str = ""
+
+
+class ComplaintUpdate(BaseModel):
+    status: Optional[str] = None
+    priority: Optional[str] = None
+    assigned_to: Optional[str] = None
+    resolution_notes: Optional[str] = None
+    department: Optional[str] = None
+
+
+class ComplaintOut(BaseModel):
+    id: str
+    tracking_code: str
+    citizen_name: str
+    contact: str
+    ward_or_location: str
+    department: str
+    category: str
+    title: str
+    description: str
+    priority: str
+    status: str
+    assigned_to: str
+    resolution_notes: str
+    created_at: datetime
+    updated_at: datetime
+
+    class Config:
+        from_attributes = True
+
+
+class SchemeCreate(BaseModel):
+    name: str
+    department: str = "General Administration"
+    category: str = "Welfare & Infrastructure"
+    status: str = "active"
+    budget_allocated: float = 0.0
+    budget_utilized: float = 0.0
+    target_beneficiaries: int = 0
+    beneficiaries_reached: int = 0
+    completion_percent: float = 0.0
+    document_id: Optional[str] = None
+    description: str = ""
+
+
+class SchemeUpdate(BaseModel):
+    status: Optional[str] = None
+    budget_allocated: Optional[float] = None
+    budget_utilized: Optional[float] = None
+    target_beneficiaries: Optional[int] = None
+    beneficiaries_reached: Optional[int] = None
+    completion_percent: Optional[float] = None
+    description: Optional[str] = None
+
+
+class SchemeOut(BaseModel):
+    id: str
+    scheme_code: str
+    name: str
+    department: str
+    category: str
+    status: str
+    budget_allocated: float
+    budget_utilized: float
+    target_beneficiaries: int
+    beneficiaries_reached: int
+    completion_percent: float
+    document_id: Optional[str] = None
+    description: str
+    created_at: datetime
+    updated_at: datetime
+
+    class Config:
+        from_attributes = True
+
+
 # Fix forward references
 TokenResponse.model_rebuild()

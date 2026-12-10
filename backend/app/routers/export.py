@@ -9,6 +9,7 @@ from app.models.models import Meeting, Summary, ActionItem, User
 from app.schemas import ExportRequest
 from app.middleware.auth import get_current_user
 from app.middleware.audit import log_action
+from app.services.report_service import stream_excel_workbook, stream_structured_pdf, utc_stamp
 
 router = APIRouter(prefix="/meetings", tags=["Export"])
 
@@ -57,6 +58,8 @@ async def export_meeting(
         return _export_pdf(meeting, summary, actions)
     elif format == "docx":
         return _export_docx(meeting, summary, actions)
+    elif format == "xlsx":
+        return _export_xlsx(meeting, summary, actions)
     else:
         raise HTTPException(status_code=400, detail=f"Unsupported format: {format}")
 
@@ -146,90 +149,55 @@ def _export_text(meeting, summary, actions):
 
 
 def _export_pdf(meeting, summary, actions):
-    """Generate a PDF export using fpdf2."""
-    try:
-        from fpdf import FPDF
-        from fpdf.enums import XPos, YPos
-    except ImportError:
-        raise HTTPException(status_code=500, detail="PDF library not installed")
+    """Generate a structured, Unicode-capable official MoM PDF report."""
+    content = summary.content if (summary and isinstance(summary.content, dict)) else {}
+    attendees_str = ", ".join(a.get("name", "") for a in (meeting.attendees or []) if a.get("name")) or "N/A"
+    conf_val = meeting.confidentiality.value if hasattr(meeting.confidentiality, "value") else str(meeting.confidentiality or "internal")
 
-    pdf = FPDF()
-    pdf.add_page()
-    pdf.set_auto_page_break(auto=True, margin=15)
+    kv_rows = [
+        ("Meeting Title", meeting.title),
+        ("Date & Time", str(meeting.date)[:19]),
+        ("Venue / Platform", meeting.venue or meeting.platform or "N/A"),
+        ("Confidentiality / Lang", f"{conf_val.upper()}  |  {str(meeting.language or 'en').upper()}"),
+        ("Attendees", attendees_str),
+    ]
 
-    def write_heading(title_text: str):
-        pdf.set_x(pdf.l_margin)
-        pdf.set_font("Helvetica", "B", 12)
-        pdf.cell(pdf.epw, 8, _pdf_safe(title_text), new_x=XPos.LMARGIN, new_y=YPos.NEXT)
+    sections = []
+    if content.get("agenda_items"):
+        sections.append({"heading": "Agenda Items", "items": [str(x) for x in content["agenda_items"]]})
+    if content.get("key_points"):
+        sections.append({"heading": "Key Discussion Points", "items": [str(x) for x in content["key_points"]]})
+    if content.get("decisions"):
+        sections.append({"heading": "Decisions Taken", "items": [str(x) for x in content["decisions"]]})
+    if content.get("flagged_items"):
+        sections.append({"heading": "Flagged / Unresolved Issues", "items": [str(x) for x in content["flagged_items"]]})
+    if not content and summary and summary.raw_text:
+        sections.append({"heading": "Meeting Summary", "markdown": summary.raw_text})
 
-    def write_body(body_text: str):
-        pdf.set_x(pdf.l_margin)
-        pdf.set_font("Helvetica", "", 10)
-        pdf.multi_cell(pdf.epw, 6, _pdf_safe(body_text), new_x=XPos.LMARGIN, new_y=YPos.NEXT)
-
-    # Title
-    pdf.set_font("Helvetica", "B", 16)
-    pdf.cell(pdf.epw, 10, _pdf_safe("Official Minutes of Meeting (MoM)"), new_x=XPos.LMARGIN, new_y=YPos.NEXT, align="C")
-    pdf.ln(4)
-
-    # Meeting info
-    write_body(f"Title: {meeting.title}")
-    write_body(f"Date: {meeting.date}")
-    write_body(f"Venue: {meeting.venue or meeting.platform or 'N/A'}")
-    pdf.ln(5)
-
-    # Summary content
-    if summary and summary.content:
-        content = summary.content
-
-        if content.get("agenda_items"):
-            write_heading("Agenda Items")
-            for idx, item in enumerate(content["agenda_items"], 1):
-                write_body(f"  {idx}. {item}")
-            pdf.ln(3)
-
-        if content.get("key_points"):
-            write_heading("Key Discussion Points")
-            for point in content["key_points"]:
-                write_body(f"  - {point}")
-            pdf.ln(3)
-
-        if content.get("decisions"):
-            write_heading("Decisions Taken")
-            for dec in content["decisions"]:
-                write_body(f"  - {dec}")
-            pdf.ln(3)
-
-        if content.get("flagged_items"):
-            write_heading("Flagged / Unresolved Issues")
-            for item in content["flagged_items"]:
-                write_body(f"  - {item}")
-            pdf.ln(3)
-
-    # Action items
     if actions:
-        write_heading("Action Items")
-        pdf.set_font("Helvetica", "", 9)
-        for a in actions:
-            pdf.set_x(pdf.l_margin)
-            pdf.multi_cell(
-                pdf.epw,
-                5,
-                _pdf_safe(
-                    f"  [{a.status.value.upper()}] {a.description} | "
-                    f"Assigned: {a.assigned_to} | "
-                    f"Deadline: {str(a.deadline)[:10] if a.deadline else 'N/A'}"
-                ),
-                new_x=XPos.LMARGIN,
-                new_y=YPos.NEXT,
-            )
+        sections.append(
+            {
+                "heading": "Action Items & Ownership",
+                "headers": ["Action Item", "Assigned To", "Deadline", "Priority", "Status"],
+                "rows": [
+                    [
+                        a.description,
+                        a.assigned_to or "TBD",
+                        str(a.deadline)[:10] if a.deadline else "N/A",
+                        (a.priority or "medium").upper(),
+                        a.status.value.upper() if hasattr(a.status, "value") else str(a.status).upper(),
+                    ]
+                    for a in actions
+                ],
+            }
+        )
 
-    buf = BytesIO(pdf.output())
-    buf.seek(0)
-    return StreamingResponse(
-        buf,
-        media_type="application/pdf",
-        headers={"Content-Disposition": f'attachment; filename="meeting_{meeting.id[:8]}.pdf"'}
+    return stream_structured_pdf(
+        filename=f"meeting_{meeting.id[:8]}.pdf",
+        title="CivicLens AI - Official Minutes of Meeting (MoM)",
+        subtitle=f"Generated {utc_stamp()}  |  Confidentiality: {conf_val.upper()}",
+        kv_rows=kv_rows,
+        sections=sections,
     )
 
 
@@ -292,4 +260,64 @@ def _export_docx(meeting, summary, actions):
         buf,
         media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
         headers={"Content-Disposition": f'attachment; filename="meeting_{meeting.id[:8]}.docx"'}
+    )
+
+
+def _export_xlsx(meeting, summary, actions):
+    """Generate a styled multi-sheet Excel (.xlsx) MoM report."""
+    content = summary.content if (summary and isinstance(summary.content, dict)) else {}
+    attendees_str = ", ".join(a.get("name", "") for a in (meeting.attendees or []) if a.get("name")) or "N/A"
+    conf_val = meeting.confidentiality.value if hasattr(meeting.confidentiality, "value") else str(meeting.confidentiality or "internal")
+
+    overview_rows = [
+        ["Meeting Title", meeting.title],
+        ["Date & Time", str(meeting.date)],
+        ["Venue / Platform", meeting.venue or meeting.platform or "N/A"],
+        ["Language", meeting.language or "en"],
+        ["Confidentiality", conf_val.upper()],
+        ["Status", meeting.status.value if hasattr(meeting.status, "value") else str(meeting.status)],
+        ["Attendees", attendees_str],
+        ["Sentiment", str(content.get("sentiment") or (meeting.sentiment.value if meeting.sentiment else "N/A"))],
+    ]
+
+    for idx, item in enumerate(content.get("agenda_items") or [], 1):
+        overview_rows.append([f"Agenda Item {idx}", str(item)])
+    for idx, point in enumerate(content.get("key_points") or [], 1):
+        overview_rows.append([f"Key Point {idx}", str(point)])
+    for idx, dec in enumerate(content.get("decisions") or [], 1):
+        overview_rows.append([f"Decision {idx}", str(dec)])
+    for idx, flag in enumerate(content.get("flagged_items") or [], 1):
+        overview_rows.append([f"Flagged Item {idx}", str(flag)])
+
+    action_rows = [
+        [
+            a.description,
+            a.assigned_to or "TBD",
+            a.assigned_to_designation or "",
+            str(a.deadline)[:10] if a.deadline else "N/A",
+            (a.priority or "medium").upper(),
+            a.status.value if hasattr(a.status, "value") else str(a.status),
+            a.notes or "",
+        ]
+        for a in actions
+    ] or [["No action items recorded", "", "", "", "", "", ""]]
+
+    return stream_excel_workbook(
+        filename=f"meeting_{meeting.id[:8]}.xlsx",
+        sheets=[
+            {
+                "title": "Minutes & Summary",
+                "banner": f"CivicLens AI — Official Minutes of Meeting: {meeting.title}",
+                "subtitle": f"Date: {str(meeting.date)[:19]} | Venue: {meeting.venue or meeting.platform or 'N/A'}",
+                "headers": ["Section / Field", "Details"],
+                "rows": overview_rows,
+            },
+            {
+                "title": "Action Items",
+                "banner": "Meeting Action Items & Accountability Tracker",
+                "subtitle": f"Total Action Items: {len(actions)}",
+                "headers": ["Action Description", "Assigned To", "Designation", "Deadline", "Priority", "Status", "Notes"],
+                "rows": action_rows,
+            },
+        ],
     )

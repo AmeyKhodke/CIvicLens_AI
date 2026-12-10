@@ -35,6 +35,13 @@ from app.services.rag_service import (
     index_document,
 )
 from app.services.summarization_service import LANGUAGE_NAMES, _call_llm
+from app.services.report_service import (
+    strip_markdown,
+    stream_excel_workbook,
+    stream_structured_docx,
+    stream_structured_pdf,
+    utc_stamp,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -745,3 +752,142 @@ async def get_document_rag_evaluation(
     _ensure_clearance_audited(db, current_user, doc, "get_document_evaluation", client_ip)
 
     return get_latest_evaluation(document_id, db)
+
+
+@router.get("/{document_id}/export")
+async def export_document_report(
+    document_id: str,
+    http_request: Request,
+    format: str = "pdf",
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Export an authorized document's executive summary, metadata, keywords, and RAGAS scores (PDF/DOCX/XLSX/JSON)."""
+    from app.services.evaluation_service import get_latest_evaluation
+
+    client_ip = get_client_ip(http_request)
+    doc = db.query(Document).filter(Document.id == document_id).first()
+    if not doc:
+        raise HTTPException(status_code=404, detail="Document not found")
+    _ensure_clearance_audited(db, current_user, doc, "export_document", client_ip)
+
+    fmt = (format or "pdf").strip().lower()
+    if fmt not in ("pdf", "docx", "xlsx", "json"):
+        raise HTTPException(status_code=400, detail="Unsupported format. Use pdf, docx, xlsx, or json.")
+
+    conf_val = doc.confidentiality.value if hasattr(doc.confidentiality, "value") else str(doc.confidentiality or "internal")
+    status_val = doc.status.value if hasattr(doc.status, "value") else str(doc.status or "")
+    eval_data = get_latest_evaluation(document_id, db)
+    doc_title = doc.title or doc.filename
+    keywords = doc.keywords or []
+    summary_clean = strip_markdown(doc.summary) or "No executive summary generated yet."
+
+    log_action(
+        db,
+        current_user.id,
+        "EXPORT",
+        "document",
+        document_id,
+        {"filename": doc.filename, "format": fmt},
+        ip_address=client_ip,
+    )
+
+    if fmt == "json":
+        return {
+            "exported_at": utc_stamp(),
+            "document": {
+                "id": doc.id,
+                "title": doc_title,
+                "filename": doc.filename,
+                "file_type": doc.file_type,
+                "category": doc.category or "Official Report",
+                "confidentiality": conf_val,
+                "status": status_val,
+                "language": doc.language,
+                "page_count": doc.page_count,
+                "ocr_applied": bool(doc.ocr_applied),
+                "keywords": keywords,
+                "summary": doc.summary or "",
+                "created_at": str(doc.created_at),
+            },
+            "rag_evaluation": eval_data,
+        }
+
+    kv_rows = [
+        ("Document Title", doc_title),
+        ("Filename", doc.filename),
+        ("Category", doc.category or "Official Report"),
+        ("Confidentiality Tier", conf_val.upper()),
+        ("Pages / Language", f"{doc.page_count or 1} pages | {str(doc.language or 'en').upper()}"),
+        ("OCR Applied", "Yes (Scanned PDF OCR)" if doc.ocr_applied else "No (Native Digital Text)"),
+        ("Keywords", ", ".join(str(k) for k in keywords) if keywords else "None"),
+    ]
+    sections = [
+        {
+            "heading": "Executive Summary",
+            "markdown": doc.summary or "No executive summary generated yet.",
+        }
+    ]
+    if eval_data:
+        metrics = eval_data.get("metrics", {})
+        sections.append(
+            {
+                "heading": "RAG Quality Evaluation (RAGAS)",
+                "headers": ["Metric", "Score", "Percentage"],
+                "rows": [
+                    ["Faithfulness", f"{metrics.get('faithfulness', 0):.2f}", f"{round(metrics.get('faithfulness', 0) * 100)}%"],
+                    ["Answer Relevancy", f"{metrics.get('answer_relevancy', 0):.2f}", f"{round(metrics.get('answer_relevancy', 0) * 100)}%"],
+                    ["Context Precision", f"{metrics.get('context_precision', 0):.2f}", f"{round(metrics.get('context_precision', 0) * 100)}%"],
+                    ["Context Recall", f"{metrics.get('context_recall', 0):.2f}", f"{round(metrics.get('context_recall', 0) * 100)}%"],
+                    ["Overall RAG Quality Score", f"{eval_data.get('overall_score', 0):.2f}", f"{round(eval_data.get('overall_score', 0) * 100)}%"],
+                ],
+            }
+        )
+
+    base_name = f"document_{doc.id[:8]}"
+    if fmt == "pdf":
+        return stream_structured_pdf(
+            filename=f"{base_name}.pdf",
+            title="CivicLens AI — Document Executive Brief",
+            subtitle=f"Generated {utc_stamp()} | Classification: {conf_val.upper()}",
+            kv_rows=kv_rows,
+            sections=sections,
+        )
+    if fmt == "docx":
+        return stream_structured_docx(
+            filename=f"{base_name}.docx",
+            title="CivicLens AI — Document Executive Brief",
+            subtitle=f"Generated {utc_stamp()} | Classification: {conf_val.upper()}",
+            kv_rows=kv_rows,
+            sections=sections,
+        )
+
+    # Excel (.xlsx)
+    meta_rows = [[k, v] for k, v in kv_rows] + [["Executive Summary", summary_clean]]
+    sheets = [
+        {
+            "title": "Document Summary",
+            "banner": f"CivicLens AI — {doc_title}",
+            "subtitle": f"Category: {doc.category or 'Official Report'} | Clearance: {conf_val.upper()} | {utc_stamp()}",
+            "headers": ["Field", "Value"],
+            "rows": meta_rows,
+        }
+    ]
+    if eval_data:
+        metrics = eval_data.get("metrics", {})
+        sheets.append(
+            {
+                "title": "RAGAS Evaluation",
+                "banner": "RAG Pipeline Quality Assessment",
+                "subtitle": f"Model: {eval_data.get('model_name', 'Groq')} | Questions: {eval_data.get('total_questions', 0)}",
+                "headers": ["Metric", "Score (0-1)", "Percentage"],
+                "rows": [
+                    ["Faithfulness", metrics.get("faithfulness", 0), f"{round(metrics.get('faithfulness', 0) * 100)}%"],
+                    ["Answer Relevancy", metrics.get("answer_relevancy", 0), f"{round(metrics.get('answer_relevancy', 0) * 100)}%"],
+                    ["Context Precision", metrics.get("context_precision", 0), f"{round(metrics.get('context_precision', 0) * 100)}%"],
+                    ["Context Recall", metrics.get("context_recall", 0), f"{round(metrics.get('context_recall', 0) * 100)}%"],
+                    ["Overall RAG Quality Score", eval_data.get("overall_score", 0), f"{round(eval_data.get('overall_score', 0) * 100)}%"],
+                ],
+            }
+        )
+    return stream_excel_workbook(filename=f"{base_name}.xlsx", sheets=sheets)

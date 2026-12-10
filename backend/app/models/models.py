@@ -62,6 +62,20 @@ class Sentiment(str, enum.Enum):
     NEUTRAL = "neutral"
 
 
+class ComplaintStatus(str, enum.Enum):
+    PENDING = "pending"
+    IN_PROGRESS = "in_progress"
+    RESOLVED = "resolved"
+    ESCALATED = "escalated"
+
+
+class SchemeStatus(str, enum.Enum):
+    PLANNED = "planned"
+    ACTIVE = "active"
+    COMPLETED = "completed"
+    ON_HOLD = "on_hold"
+
+
 # ── Helper ──
 
 def generate_uuid():
@@ -266,4 +280,46 @@ class RAGEvaluation(Base):
     # Relationships
     document = relationship("Document", back_populates="evaluations")
     evaluator = relationship("User")
+
+
+class CitizenComplaint(Base):
+    __tablename__ = "citizen_complaints"
+
+    id = Column(String, primary_key=True, default=generate_uuid)
+    tracking_code = Column(String(40), unique=True, nullable=False, index=True)
+    citizen_name = Column(String(255), nullable=False)
+    contact = Column(String(100), default="")
+    ward_or_location = Column(String(255), default="")
+    department = Column(String(255), default="General Administration")
+    category = Column(String(120), default="Public Service")
+    title = Column(String(500), nullable=False)
+    description = Column(Text, default="")
+    priority = Column(String(20), default="medium")  # low, medium, high, critical
+    status = Column(Enum(ComplaintStatus), default=ComplaintStatus.PENDING, index=True)
+    assigned_to = Column(String(255), default="")
+    resolution_notes = Column(Text, default="")
+    created_by = Column(String, ForeignKey("users.id"), nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+
+class GovernmentScheme(Base):
+    __tablename__ = "government_schemes"
+
+    id = Column(String, primary_key=True, default=generate_uuid)
+    scheme_code = Column(String(40), unique=True, nullable=False, index=True)
+    name = Column(String(500), nullable=False)
+    department = Column(String(255), default="General Administration")
+    category = Column(String(120), default="Welfare & Infrastructure")
+    status = Column(Enum(SchemeStatus), default=SchemeStatus.ACTIVE, index=True)
+    budget_allocated = Column(Float, default=0.0)
+    budget_utilized = Column(Float, default=0.0)
+    target_beneficiaries = Column(Integer, default=0)
+    beneficiaries_reached = Column(Integer, default=0)
+    completion_percent = Column(Float, default=0.0)
+    document_id = Column(String, ForeignKey("documents.id", ondelete="SET NULL"), nullable=True)
+    description = Column(Text, default="")
+    created_by = Column(String, ForeignKey("users.id"), nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 

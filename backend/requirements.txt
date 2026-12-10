@@ -32,6 +32,7 @@ ffmpeg-python==0.2.0
 python-docx==1.1.2
 reportlab==4.2.5
 fpdf2==2.8.2
+openpyxl==3.1.5
 
 # ── Task Queue ──
 celery==5.4.0

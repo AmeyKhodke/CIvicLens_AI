@@ -433,9 +433,65 @@ class ApiClient {
     return this.request<any>(`/api/documents/${documentId}/evaluation`);
   }
 
-  // ── Export ──
+  // ── Export & Governance Reports ──
   async exportMeeting(meetingId: string, format: string = 'json') {
-    return this.request<any>(`/meetings/${meetingId}/export?format=${format}`);
+    return this.request<any>(`/meetings/${meetingId}/export?format=${format}`, {
+      responseType: format === 'json' ? 'json' : 'blob',
+    });
+  }
+
+  async exportDocumentReport(documentId: string, format: 'pdf' | 'docx' | 'xlsx' | 'json' = 'pdf') {
+    return this.request<any>(`/api/documents/${documentId}/export?format=${format}`, {
+      responseType: format === 'json' ? 'json' : 'blob',
+    });
+  }
+
+  async getReportsOverview() {
+    return this.request<any>('/api/reports/overview');
+  }
+
+  async exportGovernanceReport(
+    reportType: 'documents' | 'analytics' | 'complaints' | 'schemes',
+    format: 'pdf' | 'docx' | 'xlsx' | 'json' = 'xlsx',
+    params?: { category?: string; status?: string }
+  ) {
+    const cleanParams: Record<string, string> = { format };
+    if (params?.category && params.category !== 'all') cleanParams.category = params.category;
+    if (params?.status && params.status !== 'all') cleanParams.status = params.status;
+    const query = new URLSearchParams(cleanParams).toString();
+    return this.request<any>(`/api/reports/${reportType}/export?${query}`, {
+      responseType: format === 'json' ? 'json' : 'blob',
+    });
+  }
+
+  // ── Citizen Complaints & Government Schemes ──
+  async listComplaints(params?: { status?: string; department?: string }) {
+    const cleanParams: Record<string, string> = {};
+    if (params?.status && params.status !== 'all') cleanParams.status = params.status;
+    if (params?.department && params.department !== 'all') cleanParams.department = params.department;
+    const query = new URLSearchParams(cleanParams).toString();
+    return this.request<any[]>(`/api/reports/complaints${query ? '?' + query : ''}`);
+  }
+
+  async createComplaint(data: any) {
+    return this.request<any>('/api/reports/complaints', { method: 'POST', body: data });
+  }
+
+  async updateComplaint(id: string, data: any) {
+    return this.request<any>(`/api/reports/complaints/${id}`, { method: 'PUT', body: data });
+  }
+
+  async listSchemes(status?: string) {
+    const query = status && status !== 'all' ? `?status=${encodeURIComponent(status)}` : '';
+    return this.request<any[]>(`/api/reports/schemes${query}`);
+  }
+
+  async createScheme(data: any) {
+    return this.request<any>('/api/reports/schemes', { method: 'POST', body: data });
+  }
+
+  async updateScheme(id: string, data: any) {
+    return this.request<any>(`/api/reports/schemes/${id}`, { method: 'PUT', body: data });
   }
 
   // ── Audit Trails (Admin Only) ──

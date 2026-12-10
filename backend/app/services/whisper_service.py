@@ -13,6 +13,66 @@ from typing import List
 logger = logging.getLogger(__name__)
 _local_whisper_unavailable = False
 
+_HALLUCINATION_PHRASES = {
+    "you",
+    "you.",
+    "you!",
+    "you?",
+    "thank you",
+    "thank you.",
+    "thank you!",
+    "thank you very much",
+    "thank you very much.",
+    "thanks",
+    "thanks.",
+    "thanks for watching",
+    "thanks for watching.",
+    "thanks for watching!",
+    "bye",
+    "bye.",
+    "bye-bye",
+    "bye-bye.",
+    "goodbye",
+    "goodbye.",
+    "mbc",
+    "...",
+    ".",
+    ",",
+    "?",
+    "!",
+    "uh",
+    "um",
+}
+
+
+def _filter_whisper_segments(raw_segments: List[dict]) -> List[dict]:
+    """Drop Whisper silence/no-speech hallucinations before storing transcript segments."""
+    cleaned: List[dict] = []
+    for seg in raw_segments:
+        text = (seg.get("text") or "").strip()
+        if not text:
+            continue
+
+        norm = " ".join(text.lower().split())
+        no_speech_prob = seg.get("no_speech_prob")
+        avg_logprob = seg.get("avg_logprob")
+
+        # Exact phantom hallucination words (e.g. 'you', 'thank you.') when confidence is weak or always for bare 'you'
+        if norm in _HALLUCINATION_PHRASES:
+            if norm in {"you", "you.", "you!", "you?", "...", ".", ",", "?", "!"}:
+                continue
+            if no_speech_prob is not None and float(no_speech_prob) >= 0.35:
+                continue
+            if avg_logprob is not None and float(avg_logprob) <= -0.8:
+                continue
+
+        # High Whisper no-speech probability on short utterance -> likely background noise/silence
+        if no_speech_prob is not None and float(no_speech_prob) >= 0.72 and len(norm.split()) <= 6:
+            continue
+
+        cleaned.append(seg)
+    return cleaned
+
 
 def _check_ffmpeg() -> bool:
     """Return True if ffmpeg is available in PATH."""
@@ -92,11 +152,13 @@ async def _whisper_local(
             "start": seg["start"],
             "end": seg["end"],
             "language": result.get("language", language),
+            "no_speech_prob": seg.get("no_speech_prob"),
+            "avg_logprob": seg.get("avg_logprob"),
             "speaker": "Unknown",
             "speaker_label": "",
         })
 
-    return segments
+    return _filter_whisper_segments(segments)
 
 
 def _get_audio_mime_type(audio_path: str) -> str:
@@ -153,6 +215,8 @@ async def _whisper_groq(
             "start": seg.get("start", 0),
             "end": seg.get("end", 0),
             "language": result.get("language", language),
+            "no_speech_prob": seg.get("no_speech_prob"),
+            "avg_logprob": seg.get("avg_logprob"),
             "speaker": "Unknown",
             "speaker_label": "",
         })
@@ -168,7 +232,7 @@ async def _whisper_groq(
             "speaker_label": "",
         })
 
-    return segments
+    return _filter_whisper_segments(segments)
 
 
 async def _whisper_api(
@@ -209,8 +273,10 @@ async def _whisper_api(
             "start": seg.get("start", 0),
             "end": seg.get("end", 0),
             "language": result.get("language", language),
+            "no_speech_prob": seg.get("no_speech_prob"),
+            "avg_logprob": seg.get("avg_logprob"),
             "speaker": "Unknown",
             "speaker_label": "",
         })
 
-    return segments
+    return _filter_whisper_segments(segments)

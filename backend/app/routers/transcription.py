@@ -1,6 +1,7 @@
 """Transcription router: batch transcription, live chunked recording/transcription, speaker mapping."""
 import os
 import shutil
+import subprocess
 import uuid
 import logging
 from typing import List, Optional
@@ -235,6 +236,40 @@ async def stop_live_recording(
         master_path = os.path.join(upload_dir, master_filename)
         with open(master_path, "wb") as f:
             shutil.copyfileobj(file.file, f)
+
+        # Transcode MediaRecorder WebM -> MP3 with proper duration header so browsers show exact length & seek cleanly
+        ffmpeg_bin = shutil.which("ffmpeg")
+        if ffmpeg_bin and ext == ".webm" and os.path.getsize(master_path) > 0:
+            mp3_filename = "live_recording.mp3"
+            mp3_path = os.path.join(upload_dir, mp3_filename)
+            try:
+                proc = subprocess.run(
+                    [
+                        ffmpeg_bin,
+                        "-y",
+                        "-i",
+                        master_path,
+                        "-vn",
+                        "-acodec",
+                        "libmp3lame",
+                        "-b:a",
+                        "128k",
+                        mp3_path,
+                    ],
+                    capture_output=True,
+                    timeout=120,
+                    check=False,
+                )
+                if proc.returncode == 0 and os.path.exists(mp3_path) and os.path.getsize(mp3_path) > 512:
+                    try:
+                        os.remove(master_path)
+                    except OSError:
+                        pass
+                    master_path = mp3_path
+                    master_filename = mp3_filename
+            except Exception as conv_err:
+                logger.warning(f"MP3 transcode skipped for {meeting_id}: {conv_err}")
+
         meeting.audio_file_path = master_path
         meeting.original_filename = master_filename
 

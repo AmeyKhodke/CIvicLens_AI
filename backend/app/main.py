@@ -39,7 +39,7 @@ app.add_middleware(
 )
 
 # ── Register routers ──
-from app.routers import auth, meetings, transcription, summary, actions, chat, export, documents, audit
+from app.routers import auth, meetings, transcription, summary, actions, chat, export, documents, audit, reports
 
 app.include_router(auth.router)
 app.include_router(meetings.router)
@@ -50,6 +50,7 @@ app.include_router(chat.router)
 app.include_router(export.router)
 app.include_router(documents.router)
 app.include_router(audit.router)
+app.include_router(reports.router)
 
 
 # ── Startup ──
