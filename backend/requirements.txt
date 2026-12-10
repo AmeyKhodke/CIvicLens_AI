@@ -46,5 +46,8 @@ aiofiles==24.1.0
 # ── Encryption ──
 cryptography==44.0.0
 
-# ── Document Extraction ──
+# ── Document Extraction & OCR ──
 pypdf==4.1.0
+pymupdf==2.2
+rapidocr-onnxruntime==1.4.4
+numpy==1.26.4

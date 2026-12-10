@@ -71,3 +71,40 @@ def require_role(*allowed_roles: UserRole):
             )
         return current_user
     return role_checker
+
+
+# ── Confidentiality RBAC Matrix ──
+
+ROLE_CLEARANCE_LEVELS = {
+    UserRole.ADMIN: ["public", "internal", "confidential", "restricted"],
+    UserRole.DEPT_HEAD: ["public", "internal", "confidential", "restricted"],
+    UserRole.LEADER: ["public", "internal", "confidential"],
+    UserRole.SECRETARY: ["public", "internal"],
+}
+
+
+def get_allowed_confidentiality_levels(role: UserRole) -> list[str]:
+    """Return confidentiality tiers accessible to a given user role."""
+    if isinstance(role, str):
+        try:
+            role = UserRole(role.lower())
+        except ValueError:
+            return ["public", "internal"]
+    return ROLE_CLEARANCE_LEVELS.get(role, ["public", "internal"])
+
+
+def has_confidentiality_clearance(user: User, doc_confidentiality) -> bool:
+    """Check whether the user's role grants access to the given confidentiality tier."""
+    tier = doc_confidentiality.value if hasattr(doc_confidentiality, "value") else str(doc_confidentiality or "internal")
+    return tier.lower() in get_allowed_confidentiality_levels(user.role)
+
+
+def ensure_document_clearance(user: User, doc) -> None:
+    """Raise 403 Forbidden if user lacks clearance for the document's confidentiality tier."""
+    if not has_confidentiality_clearance(user, getattr(doc, "confidentiality", "internal")):
+        tier = doc.confidentiality.value if hasattr(doc.confidentiality, "value") else str(doc.confidentiality)
+        role_val = user.role.value if hasattr(user.role, "value") else str(user.role)
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"Access denied: '{tier.upper()}' confidentiality requires higher clearance than role '{role_val}'."
+        )

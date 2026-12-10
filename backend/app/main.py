@@ -1,5 +1,11 @@
 import os
+import logging
 import warnings
+os.environ["ANONYMIZED_TELEMETRY"] = "False"
+os.environ["CHROMA_TELEMETRY"] = "False"
+logging.getLogger("chromadb.telemetry.posthog").setLevel(logging.CRITICAL)
+logging.getLogger("chromadb.telemetry.product.posthog").setLevel(logging.CRITICAL)
+
 warnings.filterwarnings("ignore", category=UserWarning, module="pypdf")
 try:
     from cryptography.utils import CryptographyDeprecationWarning

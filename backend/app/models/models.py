@@ -136,6 +136,10 @@ class Document(Base):
     title = Column(String(500), nullable=True)
     file_path = Column(String(1000), nullable=False)
     file_type = Column(String(50), nullable=False)  # pdf, docx, txt
+    category = Column(String(100), default="Official Report", index=True)
+    keywords = Column(JSON, default=list)
+    confidentiality = Column(Enum(ConfidentialityLevel), default=ConfidentialityLevel.INTERNAL, index=True)
+    ocr_applied = Column(Boolean, default=False)
     status = Column(Enum(DocumentStatus), default=DocumentStatus.UPLOADED)
     summary = Column(Text, nullable=True)
     language = Column(String(50), default="en")
@@ -151,6 +155,7 @@ class Document(Base):
 
     # Relationships
     uploader = relationship("User")
+    evaluations = relationship("RAGEvaluation", back_populates="document", cascade="all, delete-orphan")
 
 
 class TranscriptSegment(Base):
@@ -259,6 +264,6 @@ class RAGEvaluation(Base):
     created_at = Column(DateTime, default=datetime.utcnow)
 
     # Relationships
-    document = relationship("Document", backref="evaluations")
+    document = relationship("Document", back_populates="evaluations")
     evaluator = relationship("User")
 

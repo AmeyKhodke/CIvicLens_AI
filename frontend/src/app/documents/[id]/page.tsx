@@ -18,7 +18,10 @@ import {
   Check,
   Globe,
   Sparkles,
-  HelpCircle
+  HelpCircle,
+  Lock,
+  Tag,
+  ScanText
 } from 'lucide-react';
 import ExecutiveSummaryView from '@/components/ExecutiveSummaryView';
 import FormattedMessage from '@/components/FormattedMessage';
@@ -47,6 +50,7 @@ export default function DocumentDetail() {
 
   const [doc, setDoc] = useState<any>(null);
   const [loading, setLoading] = useState(true);
+  const [accessError, setAccessError] = useState<string | null>(null);
   const [deleting, setDeleting] = useState(false);
   const [chatLang, setChatLang] = useState('en');
   const [chatInput, setChatInput] = useState('');
@@ -85,6 +89,9 @@ export default function DocumentDetail() {
       if (e?.status === 401) {
         router.push('/');
         return;
+      }
+      if (e?.status === 403) {
+        setAccessError(e.message || 'Access denied for this confidentiality level.');
       }
       console.error('Failed to load document:', e);
     } finally {
@@ -211,7 +218,9 @@ export default function DocumentDetail() {
   if (!doc) {
     return (
       <div style={{ padding: 40, textAlign: 'center' }}>
-        <p style={{ color: '#fb7185', fontSize: 16 }}>Document not found or has been removed.</p>
+        <p style={{ color: '#fb7185', fontSize: 16 }}>
+          {accessError || 'Document not found or has been removed.'}
+        </p>
         <button onClick={() => router.push('/documents')} className="btn-primary" style={{ marginTop: 16 }}>
           Back to Documents
         </button>
@@ -242,13 +251,28 @@ export default function DocumentDetail() {
           <h1 style={{ fontSize: 18, fontWeight: 700, color: '#f1f5f9', margin: 0 }}>
             {doc.title || doc.filename}
           </h1>
-          <div style={{ display: 'flex', gap: 12, alignItems: 'center', marginTop: 4 }}>
+          <div style={{ display: 'flex', gap: 10, alignItems: 'center', marginTop: 4, flexWrap: 'wrap' }}>
             <span style={{ fontSize: 12, color: '#94a3b8', display: 'flex', alignItems: 'center', gap: 4 }}>
               <Clock size={13} /> {new Date(doc.created_at).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' })}
             </span>
             {doc.page_count && (
               <span style={{ fontSize: 12, color: '#f0d078', fontWeight: 600 }}>
                 📄 {doc.page_count} Pages
+              </span>
+            )}
+            {doc.category && (
+              <span style={{ fontSize: 11, fontWeight: 600, padding: '2px 8px', borderRadius: 6, background: 'rgba(255,255,255,0.06)', color: '#cbd5e1' }}>
+                {doc.category}
+              </span>
+            )}
+            {doc.confidentiality && (
+              <span style={{ fontSize: 11, fontWeight: 600, padding: '2px 8px', borderRadius: 6, background: 'rgba(56,189,248,0.12)', color: '#38bdf8', border: '1px solid rgba(56,189,248,0.28)', display: 'inline-flex', alignItems: 'center', gap: 4, textTransform: 'uppercase' }}>
+                <Lock size={10} /> {doc.confidentiality}
+              </span>
+            )}
+            {doc.ocr_applied && (
+              <span style={{ fontSize: 11, fontWeight: 600, padding: '2px 8px', borderRadius: 6, background: 'rgba(139,92,246,0.14)', color: '#c4b5fd', border: '1px solid rgba(139,92,246,0.28)', display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                <ScanText size={11} /> OCR Scanned
               </span>
             )}
             <span style={{ 
@@ -264,6 +288,16 @@ export default function DocumentDetail() {
               {doc.status}
             </span>
           </div>
+          {doc.keywords?.length > 0 && (
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginTop: 6, flexWrap: 'wrap' }}>
+              <Tag size={11} color="#64748b" />
+              {doc.keywords.map((kw: string, i: number) => (
+                <span key={i} style={{ fontSize: 10.5, padding: '2px 8px', borderRadius: 12, background: 'rgba(240,208,120,0.08)', color: '#f0d078', border: '1px solid rgba(240,208,120,0.2)' }}>
+                  {kw}
+                </span>
+              ))}
+            </div>
+          )}
         </div>
 
         <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>

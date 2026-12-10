@@ -1,29 +1,54 @@
-"""Router for Document Upload, Summarization, and Q&A (RAG)."""
-import os
+"""Router for Document Upload, Classification, Keyword Extraction, OCR, Confidentiality RBAC, and RAG."""
 import logging
+import os
 from typing import List, Optional
-from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form, BackgroundTasks
+from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, HTTPException, UploadFile
 from sqlalchemy.orm import Session
+
 from app.database import get_db
-from app.models.models import User, Document, DocumentStatus
-from app.middleware.auth import get_current_user
-from app.schemas import (
-    DocumentOut, DocumentChatRequest, DocumentChatResponse,
-    RAGEvaluationRequest, RAGEvaluationResponse
+from app.middleware.audit import log_action
+from app.middleware.auth import (
+    ensure_document_clearance,
+    get_allowed_confidentiality_levels,
+    get_current_user,
 )
-from app.services.document_service import save_and_extract_document
-from app.services.rag_service import index_document, ask_document_question, ask_global_document_question
-from app.services.summarization_service import _call_llm
+from app.models.models import Document, DocumentStatus, RAGEvaluation, User
+from app.schemas import (
+    DocumentChatRequest,
+    DocumentChatResponse,
+    DocumentOut,
+    DocumentUpdate,
+    RAGEvaluationRequest,
+    RAGEvaluationResponse,
+)
+from app.services.document_service import (
+    classify_and_extract_keywords,
+    normalize_category,
+    parse_confidentiality,
+    save_and_extract_document,
+)
+from app.services.rag_service import (
+    ask_document_question,
+    ask_global_document_question,
+    delete_document_vectors,
+    get_chroma_db,
+    index_document,
+)
+from app.services.summarization_service import LANGUAGE_NAMES, _call_llm
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/documents", tags=["Documents"])
 
 
-async def process_document_background(db: Session, document_id: str, extracted_text: str):
-    """Background task to vectorize document and generate a summary."""
-    # Use a fresh DB session for background task to avoid session closed errors
+async def process_document_background(
+    document_id: str,
+    extracted_text: str,
+    requested_category: Optional[str] = "auto",
+):
+    """Background task to classify, extract keywords, summarize, and vectorize a document."""
     from app.database import SessionLocal
+
     bg_db = SessionLocal()
     try:
         doc = bg_db.query(Document).filter(Document.id == document_id).first()
@@ -36,70 +61,85 @@ async def process_document_background(db: Session, document_id: str, extracted_t
         bg_db.commit()
         logger.info(f"Document {document_id} ({doc.filename}): Starting processing...")
 
-        # 2. Generate Summary in the requested language
-        doc_lang = doc.language or "en"
-        from app.services.summarization_service import LANGUAGE_NAMES
-        lang_name = LANGUAGE_NAMES.get(doc_lang, "English")
+        # 2. Classify category & extract keywords
+        category, keywords = await classify_and_extract_keywords(
+            text=extracted_text,
+            title=doc.title or doc.filename,
+            requested_category=requested_category,
+        )
+        doc.category = category
+        doc.keywords = keywords
+        bg_db.commit()
+        logger.info(f"Document {document_id}: Classified as '{category}' with {len(keywords)} keywords")
 
+        # 3. Generate Summary in the requested language
+        doc_lang = doc.language or "en"
+        lang_name = LANGUAGE_NAMES.get(doc_lang, "English")
         logger.info(f"Document {document_id}: Generating AI summary in {lang_name}...")
-        
-        # Prepare text safely within LLM context budget (RAG will index the full text)
+
         if len(extracted_text) > 8000:
             doc_sample = extracted_text[:5000] + "\n\n[... content truncated for summary ...]\n\n" + extracted_text[-3000:]
         else:
             doc_sample = extracted_text
 
         if doc_lang != "en":
-            system_prompt = f"You are an elite government executive analyst. Produce a concise, high-impact executive summary strictly in {lang_name}. Total length MUST be between 200 to 300 words maximum. Be direct, formal, and highlight only critical figures and decisions. Do not write excessive prose."
-            user_prompt = f"""Generate a crisp, concise EXECUTIVE SUMMARY of this governance document strictly in {lang_name} (max 250-300 words).
+            system_prompt = f"You are an elite government executive analyst. Produce a concise, high-impact executive summary strictly in {lang_name}. Total length MUST be between 250 to 350 words maximum. Be direct, formal, and highlight critical figures, key findings, and decisions. Do not write excessive prose."
+            user_prompt = f"""Generate a crisp, comprehensive EXECUTIVE SUMMARY of this governance document strictly in {lang_name} (max 300-350 words).
                             Format exactly with these 4 clear sections in {lang_name}:
                             ## 📌 Overview (विहंगावलोकन / सारांश)
                             (2-3 concise sentences on document context, authority, and period)
 
-                            ## 🔍 Key Findings (मुख्य निरीक्षणे व मुद्दे)
-                            (3-4 bullet points of the most critical findings with key numbers)
+                            ## 🔍 Key Points & Findings (मुख्य निरीक्षणे व महत्त्वाचे मुद्दे)
+                            (3-4 detailed bullet points of the most critical findings, policy objectives, and key numbers)
 
                             ## 💰 Financial Highlights (आर्थिक ठळक मुद्दे)
-                            (2-3 bullet points on budget, expenditure, or irregularities, if applicable)
+                            (2-3 bullet points on budget, expenditure, funding, or resource allocations, if applicable)
 
-                            ## ⚡ Key Actions & Decisions (निर्णय व कृती)
-                            (2-3 concrete directives, required compliance actions, and next steps)
+                            ## ⚡ Key Actions, Decisions & Conclusion (निर्णय, पुढील कृती व निष्कर्ष)
+                            (2-3 concrete directives, required compliance actions, resolutions, and executive conclusion)
 
                             DOCUMENT CONTENT:
                             {doc_sample}"""
         else:
-            system_prompt = "You are an elite government executive analyst. Produce a concise, high-impact executive summary. Total length MUST be between 200 to 300 words maximum. Be direct, formal, and highlight only critical figures and decisions. Do not write excessive prose."
-            user_prompt = f"""Generate a crisp, concise EXECUTIVE SUMMARY of this governance document (max 250-300 words).
+            system_prompt = "You are an elite government executive analyst. Produce a concise, high-impact executive summary. Total length MUST be between 250 to 350 words maximum. Be direct, formal, and highlight critical figures, key points, decisions, and conclusions. Do not write excessive prose."
+            user_prompt = f"""Generate a crisp, comprehensive EXECUTIVE SUMMARY of this governance document (max 300-350 words).
 
             Format exactly with these 4 clear sections:
             ## 📌 Overview
             (2-3 concise sentences on document context, issuing authority, and period)
 
-            ## 🔍 Key Findings
-            (3-4 bullet points of the most critical findings with key figures)
+            ## 🔍 Key Points & Findings
+            (3-4 detailed bullet points of the most critical findings, core takeaways, and specific figures)
 
             ## 💰 Financial Highlights
-            (2-3 bullet points on budget, expenditure, revenue, or irregularities)
+            (2-3 bullet points on budget, expenditure, revenue, funding, or resource metrics)
 
-            ## ⚡ Key Actions & Decisions
-            (2-3 concrete directives, required compliance actions, and next steps)
+            ## ⚡ Key Actions, Decisions & Conclusion
+            (2-3 concrete directives, required compliance actions, mandates, and executive conclusion)
 
             DOCUMENT CONTENT:
             {doc_sample}"""
 
         summary = await _call_llm(system_prompt, user_prompt)
-        
+
         doc.summary = summary
         bg_db.commit()
         logger.info(f"Document {document_id}: Summary generated in {lang_name} ({len(summary)} chars)")
 
-        # 3. Vectorize for RAG
+        # 4. Vectorize for RAG with category & confidentiality metadata
         logger.info(f"Document {document_id}: Indexing for RAG...")
-        meta = {"filename": doc.filename, "file_type": doc.file_type, "title": doc.title or doc.filename}
+        conf_val = doc.confidentiality.value if hasattr(doc.confidentiality, "value") else str(doc.confidentiality or "internal")
+        meta = {
+            "filename": doc.filename,
+            "file_type": doc.file_type,
+            "title": doc.title or doc.filename,
+            "category": doc.category or "Official Report",
+            "confidentiality": conf_val,
+        }
         num_chunks = await index_document(document_id, extracted_text, doc_metadata=meta)
         logger.info(f"Document {document_id}: Indexed {num_chunks} chunks")
 
-        # 4. Mark as READY
+        # 5. Mark as READY
         doc.status = DocumentStatus.READY
         bg_db.commit()
         logger.info(f"Document {document_id}: Processing complete ✅")
@@ -126,27 +166,52 @@ async def upload_document(
     file: UploadFile = File(...),
     title: Optional[str] = Form(None),
     language: str = Form("en"),
+    category: Optional[str] = Form("auto"),
+    confidentiality: str = Form("internal"),
     current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
 ):
-    """Upload a document (PDF, DOCX, TXT) and process it for summarization and Q&A."""
+    """Upload a document (PDF, DOCX, TXT) with OCR fallback, AI classification, and confidentiality tier."""
+    role_val = current_user.role.value if hasattr(current_user.role, "value") else str(current_user.role)
+    if role_val == "leader":
+        raise HTTPException(status_code=403, detail="Public Leader role has read-only access and cannot upload documents.")
+
     ext = os.path.splitext(file.filename)[1].lower()
     if ext not in [".pdf", ".docx", ".txt"]:
         raise HTTPException(status_code=400, detail="Only PDF, DOCX, and TXT files are supported")
-    
+
+    conf_enum = parse_confidentiality(confidentiality)
+    allowed = get_allowed_confidentiality_levels(current_user.role)
+    if conf_enum.value not in allowed:
+        raise HTTPException(
+            status_code=403,
+            detail=f"Role '{role_val}' is not authorized to upload '{conf_enum.value}' confidentiality documents.",
+        )
+
     db_doc, extracted_text = await save_and_extract_document(
         db=db,
         upload_file=file,
         uploaded_by=current_user.id,
         title=title,
-        language=language
+        language=language,
+        category=category,
+        confidentiality=conf_enum.value,
     )
-    
-    if extracted_text:
-        background_tasks.add_task(process_document_background, db, db_doc.id, extracted_text)
+
+    log_action(
+        db,
+        current_user.id,
+        "UPLOAD",
+        "document",
+        db_doc.id,
+        {"filename": file.filename, "confidentiality": conf_enum.value, "ocr_applied": db_doc.ocr_applied},
+    )
+
+    if extracted_text and extracted_text.strip():
+        background_tasks.add_task(process_document_background, db_doc.id, extracted_text, category)
     else:
         db_doc.status = DocumentStatus.FAILED
-        db_doc.summary = "No text could be extracted from the document."
+        db_doc.summary = "No text could be extracted from the document (even after OCR attempt)."
         db.commit()
 
     return db_doc
@@ -154,25 +219,71 @@ async def upload_document(
 
 @router.get("/", response_model=List[DocumentOut])
 async def list_documents(
+    search: Optional[str] = None,
+    category: Optional[str] = None,
+    confidentiality: Optional[str] = None,
     current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
 ):
-    """List all documents uploaded."""
-    return db.query(Document).order_by(Document.created_at.desc()).all()
+    """List authorized documents filtered by user's role clearance, search query, category, and confidentiality."""
+    allowed_tiers = set(get_allowed_confidentiality_levels(current_user.role))
+    all_docs = db.query(Document).order_by(Document.created_at.desc()).all()
+
+    filtered: List[Document] = []
+    search_q = (search or "").strip().lower()
+    cat_q = (category or "").strip()
+    conf_q = (confidentiality or "").strip().lower()
+
+    for doc in all_docs:
+        doc_conf = doc.confidentiality.value if hasattr(doc.confidentiality, "value") else str(doc.confidentiality or "internal")
+        doc_conf_lower = doc_conf.lower()
+
+        # Confidentiality RBAC filter
+        if doc_conf_lower not in allowed_tiers:
+            continue
+
+        # Explicit confidentiality UI filter
+        if conf_q and conf_q != "all" and doc_conf_lower != conf_q:
+            continue
+
+        # Category UI filter
+        doc_cat = (doc.category or "Official Report").strip()
+        if cat_q and cat_q.lower() != "all" and doc_cat.lower() != cat_q.lower():
+            continue
+
+        # Search query across title, filename, summary, category, and keywords
+        if search_q:
+            keywords_str = " ".join(str(k) for k in (doc.keywords or []))
+            haystack = " ".join([
+                doc.title or "",
+                doc.filename or "",
+                doc_cat,
+                keywords_str,
+                doc.summary or "",
+            ]).lower()
+            if search_q not in haystack:
+                continue
+
+        filtered.append(doc)
+
+    return filtered
 
 
 @router.post("/assistant/chat", response_model=DocumentChatResponse)
 async def global_assistant_chat(
     request: DocumentChatRequest,
     current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
 ):
-    """Ask questions across ALL processed documents (global RAG assistant)."""
+    """Ask questions across ALL authorized documents (RBAC-filtered global RAG assistant)."""
     try:
+        allowed_tiers = get_allowed_confidentiality_levels(current_user.role)
         answer_data = await ask_global_document_question(
             question=request.question,
-            language=request.language
+            language=request.language,
+            allowed_confidentiality=allowed_tiers,
         )
+        log_action(db, current_user.id, "GLOBAL_CHAT", "document", None, {"question": request.question[:120]})
         return answer_data
     except Exception as e:
         logger.exception(f"Global assistant chat failed: {e}")
@@ -185,12 +296,92 @@ async def global_assistant_chat(
 async def get_document(
     document_id: str,
     current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
 ):
-    """Get metadata and summary of an uploaded document."""
+    """Get metadata and summary of an authorized document."""
     doc = db.query(Document).filter(Document.id == document_id).first()
     if not doc:
         raise HTTPException(status_code=404, detail="Document not found")
+    ensure_document_clearance(current_user, doc)
+    return doc
+
+
+@router.put("/{document_id}", response_model=DocumentOut)
+async def update_document_metadata(
+    document_id: str,
+    update: DocumentUpdate,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Update document title, category, confidentiality tier, or keywords."""
+    role_val = current_user.role.value if hasattr(current_user.role, "value") else str(current_user.role)
+    if role_val == "leader":
+        raise HTTPException(status_code=403, detail="Public Leader role has read-only access.")
+
+    doc = db.query(Document).filter(Document.id == document_id).first()
+    if not doc:
+        raise HTTPException(status_code=404, detail="Document not found")
+    ensure_document_clearance(current_user, doc)
+
+    if update.title is not None and update.title.strip():
+        doc.title = update.title.strip()
+    if update.category is not None and update.category.strip():
+        norm_cat = normalize_category(update.category)
+        if norm_cat != "auto":
+            doc.category = norm_cat
+    if update.confidentiality is not None:
+        new_conf = parse_confidentiality(update.confidentiality)
+        if new_conf.value not in get_allowed_confidentiality_levels(current_user.role):
+            raise HTTPException(
+                status_code=403,
+                detail=f"Role '{role_val}' cannot assign '{new_conf.value}' confidentiality.",
+            )
+        doc.confidentiality = new_conf
+    if update.keywords is not None:
+        doc.keywords = [str(k).strip() for k in update.keywords if str(k).strip()][:10]
+
+    db.commit()
+    db.refresh(doc)
+    log_action(db, current_user.id, "UPDATE", "document", document_id, {"category": doc.category})
+    return doc
+
+
+@router.post("/{document_id}/reclassify", response_model=DocumentOut)
+async def reclassify_document(
+    document_id: str,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Auto-classify category and extract keywords for an existing document."""
+    role_val = current_user.role.value if hasattr(current_user.role, "value") else str(current_user.role)
+    if role_val == "leader":
+        raise HTTPException(status_code=403, detail="Public Leader role has read-only access.")
+
+    doc = db.query(Document).filter(Document.id == document_id).first()
+    if not doc:
+        raise HTTPException(status_code=404, detail="Document not found")
+    ensure_document_clearance(current_user, doc)
+
+    sample_text = (doc.summary or "") + "\n"
+    try:
+        vector_db = get_chroma_db()
+        chunks = vector_db.as_retriever(search_kwargs={"k": 4, "filter": {"document_id": document_id}}).invoke(
+            doc.title or doc.filename
+        )
+        sample_text += "\n".join(c.page_content for c in chunks)
+    except Exception:
+        pass
+
+    category, keywords = await classify_and_extract_keywords(
+        text=sample_text or (doc.title or doc.filename),
+        title=doc.title or doc.filename,
+        requested_category="auto",
+    )
+    doc.category = category
+    doc.keywords = keywords
+    db.commit()
+    db.refresh(doc)
+    log_action(db, current_user.id, "RECLASSIFY", "document", document_id, {"category": category})
     return doc
 
 
@@ -199,26 +390,28 @@ async def chat_with_document(
     document_id: str,
     request: DocumentChatRequest,
     current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
 ):
-    """Ask questions about a specific document using RAG."""
+    """Ask questions about a specific authorized document using RAG."""
     doc = db.query(Document).filter(Document.id == document_id).first()
     if not doc:
         raise HTTPException(status_code=404, detail="Document not found")
-    
+    ensure_document_clearance(current_user, doc)
+
     if doc.status.value != "ready":
         raise HTTPException(
             status_code=400,
-            detail=f"Document is not ready for Q&A. Current status: {doc.status.value}"
+            detail=f"Document is not ready for Q&A. Current status: {doc.status.value}",
         )
-    
+
     try:
         answer_data = await ask_document_question(
             document_id=document_id,
             question=request.question,
             language=request.language,
-            doc_obj=doc
+            doc_obj=doc,
         )
+        log_action(db, current_user.id, "CHAT", "document", document_id, {"question": request.question[:120]})
         return answer_data
     except Exception as e:
         logger.exception(f"Document chat failed for {document_id}: {e}")
@@ -229,13 +422,17 @@ async def chat_with_document(
 async def delete_document(
     document_id: str,
     current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
 ):
     """Delete a document, its physical file, and its ChromaDB vector embeddings."""
-    from app.services.rag_service import delete_document_vectors
+    role_val = current_user.role.value if hasattr(current_user.role, "value") else str(current_user.role)
+    if role_val == "leader":
+        raise HTTPException(status_code=403, detail="Public Leader role has read-only access.")
+
     doc = db.query(Document).filter(Document.id == document_id).first()
     if not doc:
         raise HTTPException(status_code=404, detail="Document not found")
+    ensure_document_clearance(current_user, doc)
 
     # 1. Delete physical file from disk if present
     if doc.file_path and os.path.exists(doc.file_path):
@@ -248,10 +445,15 @@ async def delete_document(
     # 2. Delete ChromaDB vector embeddings
     await delete_document_vectors(document_id)
 
-    # 3. Delete from DB
+    # 3. Delete associated evaluation records from DB
+    db.query(RAGEvaluation).filter(RAGEvaluation.document_id == document_id).delete(synchronize_session=False)
+
+    # 4. Delete document from DB
+    filename = doc.filename
     db.delete(doc)
     db.commit()
-    logger.info(f"Deleted document record {document_id} ({doc.filename})")
+    log_action(db, current_user.id, "DELETE", "document", document_id, {"filename": filename})
+    logger.info(f"Deleted document record {document_id} ({filename})")
 
     return {"message": "Document deleted successfully", "id": document_id}
 
@@ -263,29 +465,26 @@ async def evaluate_document_rag(
     document_id: str,
     request: Optional[RAGEvaluationRequest] = None,
     current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
 ):
-    """
-    Run RAGAS evaluation (Faithfulness, Answer Relevancy, Context Precision, Context Recall)
-    on the document's retrieval & generation pipeline.
-    """
+    """Run RAGAS evaluation on an authorized document's retrieval & generation pipeline."""
     from app.services.evaluation_service import run_ragas_evaluation
 
-    # RBAC check: Read-only leader cannot trigger re-evaluations
     if current_user.role and current_user.role.value == "leader":
         raise HTTPException(
-            status_code=403, 
-            detail="Public Leader role has read-only access. Only officers or administrators can trigger evaluations."
+            status_code=403,
+            detail="Public Leader role has read-only access. Only officers or administrators can trigger evaluations.",
         )
 
     doc = db.query(Document).filter(Document.id == document_id).first()
     if not doc:
         raise HTTPException(status_code=404, detail="Document not found")
+    ensure_document_clearance(current_user, doc)
 
     if doc.status.value != "ready":
         raise HTTPException(
-            status_code=400, 
-            detail=f"Document is not ready for evaluation. Current status: {doc.status.value}"
+            status_code=400,
+            detail=f"Document is not ready for evaluation. Current status: {doc.status.value}",
         )
 
     custom_q = [q.model_dump() for q in request.custom_questions] if request and request.custom_questions else None
@@ -297,8 +496,9 @@ async def evaluate_document_rag(
             db=db,
             user_id=current_user.id,
             custom_questions=custom_q,
-            top_k=top_k
+            top_k=top_k,
         )
+        log_action(db, current_user.id, "EVALUATE", "document", document_id)
         return eval_result
     except Exception as e:
         logger.exception(f"RAGAS evaluation failed for {document_id}: {e}")
@@ -309,14 +509,14 @@ async def evaluate_document_rag(
 async def get_document_rag_evaluation(
     document_id: str,
     current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
 ):
-    """Fetch the latest cached RAGAS evaluation results for a document."""
+    """Fetch the latest cached RAGAS evaluation results for an authorized document."""
     from app.services.evaluation_service import get_latest_evaluation
-    
+
     doc = db.query(Document).filter(Document.id == document_id).first()
     if not doc:
         raise HTTPException(status_code=404, detail="Document not found")
+    ensure_document_clearance(current_user, doc)
 
-    eval_result = get_latest_evaluation(document_id, db)
-    return eval_result
+    return get_latest_evaluation(document_id, db)

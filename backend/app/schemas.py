@@ -198,14 +198,26 @@ class ActionItemUpdate(BaseModel):
 class DocumentBase(BaseModel):
     title: Optional[str] = None
     language: str = "en"
+    category: Optional[str] = "Official Report"
+    confidentiality: str = "internal"
 
 class DocumentCreate(DocumentBase):
     pass
+
+class DocumentUpdate(BaseModel):
+    title: Optional[str] = None
+    category: Optional[str] = None
+    confidentiality: Optional[str] = None
+    keywords: Optional[List[str]] = None
 
 class DocumentOut(DocumentBase):
     id: str
     filename: str
     file_type: str
+    category: Optional[str] = "Official Report"
+    keywords: List[str] = Field(default_factory=list)
+    confidentiality: str = "internal"
+    ocr_applied: bool = False
     status: str
     page_count: Optional[int] = 1
     file_size: Optional[int] = 0

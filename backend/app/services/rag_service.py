@@ -337,25 +337,39 @@ Direct Concise Answer:"""
 async def ask_global_document_question(
     question: str,
     language: str = "en",
-    top_k: int = 8
+    top_k: int = 8,
+    allowed_confidentiality: list = None
 ) -> dict:
-    """Retrieve relevant chunks and summaries from ALL documents in ChromaDB/DB and answer accurately."""
+    """Retrieve relevant chunks and summaries from ALL authorized documents in ChromaDB/DB."""
     from app.database import SessionLocal
     from app.models.models import Document, DocumentStatus
-    
-    # 1. Fetch metadata & summaries of all active uploaded documents
+
+    allowed_tiers = {str(t).lower() for t in (allowed_confidentiality or ["public", "internal", "confidential", "restricted"])}
+
+    # 1. Fetch metadata & summaries of authorized READY documents
     doc_registry_text = ""
+    allowed_doc_ids = set()
+    db = SessionLocal()
     try:
-        db = SessionLocal()
         all_docs = db.query(Document).filter(Document.status == DocumentStatus.READY).all()
-        if all_docs:
+        authorized_docs = []
+        for d in all_docs:
+            tier = d.confidentiality.value if hasattr(d.confidentiality, "value") else str(d.confidentiality or "internal")
+            if tier.lower() in allowed_tiers:
+                authorized_docs.append(d)
+                allowed_doc_ids.add(d.id)
+
+        if authorized_docs:
             doc_lines = []
-            for d in all_docs:
+            for d in authorized_docs:
                 size_kb = (d.file_size or 0) / 1024
                 size_str = f"{size_kb / 1024:.2f} MB" if size_kb >= 1024 else f"{size_kb:.1f} KB"
-                doc_lines.append(f"• Document: \"{d.title or d.filename}\" ({d.file_type.upper()}, {d.page_count or 1} pages, {size_str})")
+                cat = getattr(d, "category", None) or "Official Report"
+                tier = d.confidentiality.value if hasattr(d.confidentiality, "value") else str(d.confidentiality or "internal")
+                doc_lines.append(
+                    f"• Document: \"{d.title or d.filename}\" [{cat} | {tier.upper()}] ({d.file_type.upper()}, {d.page_count or 1} pages, {size_str})"
+                )
                 if d.summary:
-                    # Provide concise excerpt of the summary
                     summary_clean = d.summary.replace("\n", " ")[:250] + "..."
                     doc_lines.append(f"  Summary Preview: {summary_clean}")
             doc_registry_text = "INDEXED GOVERNANCE DOCUMENTS OVERVIEW:\n" + "\n".join(doc_lines)
@@ -364,15 +378,24 @@ async def ask_global_document_question(
     finally:
         db.close()
 
-    # 2. Retrieve vector context across all documents
+    if not allowed_doc_ids:
+        return {
+            "answer": "No accessible documents are available for your security clearance level, or no documents have finished processing yet.",
+            "sources": []
+        }
+
+    # 2. Retrieve wider candidate vector pool and enforce document-clearance filtering
     vector_db = get_chroma_db()
-    search_kwargs = {"k": top_k}
-    retriever = vector_db.as_retriever(search_kwargs=search_kwargs)
-    docs = retriever.invoke(question)
-    
+    retriever = vector_db.as_retriever(search_kwargs={"k": max(top_k * 3, 20)})
+    raw_docs = retriever.invoke(question)
+    docs = [
+        d for d in (raw_docs or [])
+        if d.metadata.get("document_id") in allowed_doc_ids
+    ][:top_k]
+
     if not docs and not doc_registry_text:
         return {
-            "answer": "I could not find any uploaded documents in the system. Please upload some PDF, DOCX, or TXT documents in the Documents section first.",
+            "answer": "I could not find any accessible documents in the system. Please upload PDF, DOCX, or TXT documents in the Documents section first.",
             "sources": []
         }
     

@@ -6,7 +6,8 @@ import {
   FileText, FileUp, BrainCircuit, Loader2, CheckCircle2, 
   AlertCircle, RefreshCw, MessageSquare, Send, X, Trash2,
   Copy, Check, Globe, Sparkles, HelpCircle, Layers, FileCode,
-  PanelLeftClose, PanelLeft, Columns, BookOpen, BarChart3
+  PanelLeftClose, PanelLeft, Columns, BookOpen, BarChart3,
+  Search, Tag, Lock, ScanText, Filter
 } from 'lucide-react';
 import ExecutiveSummaryView from '@/components/ExecutiveSummaryView';
 import RAGEvaluationView from '@/components/RAGEvaluationView';
@@ -17,6 +18,28 @@ const statusColor = (s: string) => {
   if (l === 'ready') return { bg: 'rgba(16,185,129,0.15)', color: '#10b981', border: 'rgba(16,185,129,0.3)' };
   if (l === 'failed') return { bg: 'rgba(244,63,94,0.15)', color: '#f43f5e', border: 'rgba(244,63,94,0.3)' };
   return { bg: 'rgba(245,158,11,0.15)', color: '#f59e0b', border: 'rgba(245,158,11,0.3)' };
+};
+
+const DOCUMENT_CATEGORIES = [
+  'Government Policy',
+  'Circular',
+  'Official Report',
+  'Notification',
+  'Scheme Document',
+  'Legal Document',
+];
+
+const CONFIDENTIALITY_TIERS: Record<string, { label: string; color: string; bg: string; border: string }> = {
+  public: { label: 'Public', color: '#34d399', bg: 'rgba(16,185,129,0.12)', border: 'rgba(16,185,129,0.28)' },
+  internal: { label: 'Internal', color: '#38bdf8', bg: 'rgba(56,189,248,0.12)', border: 'rgba(56,189,248,0.28)' },
+  confidential: { label: 'Confidential', color: '#f59e0b', bg: 'rgba(245,158,11,0.12)', border: 'rgba(245,158,11,0.28)' },
+  restricted: { label: 'Restricted', color: '#fb7185', bg: 'rgba(244,63,94,0.14)', border: 'rgba(244,63,94,0.32)' },
+};
+
+const getAssignableConfidentialityTiers = (role?: string) => {
+  const r = (role || '').toLowerCase();
+  if (r === 'admin' || r === 'dept_head') return ['public', 'internal', 'confidential', 'restricted'];
+  return ['public', 'internal'];
 };
 
 const LANGUAGES = [
@@ -51,7 +74,16 @@ export default function DocumentsPage() {
   const [uploadFile, setUploadFile] = useState<File | null>(null);
   const [uploadTitle, setUploadTitle] = useState('');
   const [uploadLang, setUploadLang] = useState('en');
+  const [uploadCategory, setUploadCategory] = useState('auto');
+  const [uploadConfidentiality, setUploadConfidentiality] = useState('internal');
   const [uploading, setUploading] = useState(false);
+
+  // Search, filter & metadata state
+  const [searchQuery, setSearchQuery] = useState('');
+  const [categoryFilter, setCategoryFilter] = useState('all');
+  const [confidentialityFilter, setConfidentialityFilter] = useState('all');
+  const [updatingMeta, setUpdatingMeta] = useState(false);
+  const [reclassifying, setReclassifying] = useState(false);
   
   // Delete state
   const [deletingId, setDeletingId] = useState<string | null>(null);
@@ -78,8 +110,14 @@ export default function DocumentsPage() {
       return;
     }
     api.getProfile().then(setCurrentUser).catch(() => {});
-    loadDocs();
   }, []);
+
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      loadDocs();
+    }, 180);
+    return () => clearTimeout(timer);
+  }, [searchQuery, categoryFilter, confidentialityFilter]);
 
   // Smooth scroll to bottom on new message or loading change
   useEffect(() => {
@@ -119,11 +157,20 @@ export default function DocumentsPage() {
       return;
     }
     try {
-      const docs = await api.getDocuments();
+      const docs = await api.getDocuments({
+        search: searchQuery,
+        category: categoryFilter,
+        confidentiality: confidentialityFilter,
+      });
       setDocuments(docs || []);
-      if (docs && docs.length > 0 && !selectedDoc) {
-        setSelectedDoc(docs[0]);
-        if (docs[0].language) setChatLang(docs[0].language);
+      if (docs && docs.length > 0) {
+        setSelectedDoc((prev: any) => {
+          const stillExists = prev && docs.find((d: any) => d.id === prev.id);
+          return stillExists || docs[0];
+        });
+        if (!selectedDoc && docs[0].language) setChatLang(docs[0].language);
+      } else {
+        setSelectedDoc(null);
       }
     } catch (e: any) {
       if (e?.status === 401) {
@@ -208,10 +255,18 @@ export default function DocumentsPage() {
     if (!uploadFile) return;
     setUploading(true);
     try {
-      const res = await api.uploadDocument(uploadFile, uploadTitle || uploadFile.name, uploadLang);
+      const res = await api.uploadDocument(
+        uploadFile,
+        uploadTitle || uploadFile.name,
+        uploadLang,
+        uploadCategory,
+        uploadConfidentiality
+      );
       setShowUploadModal(false);
       setUploadFile(null);
       setUploadTitle('');
+      setUploadCategory('auto');
+      setUploadConfidentiality('internal');
       await loadDocs();
       setSelectedDoc(res);
       setChatLang(uploadLang);
@@ -219,6 +274,34 @@ export default function DocumentsPage() {
       alert(err.message || 'Upload failed');
     } finally {
       setUploading(false);
+    }
+  };
+
+  const handleUpdateDocMetadata = async (patch: { category?: string; confidentiality?: string }) => {
+    if (!selectedDoc || isReadOnly) return;
+    setUpdatingMeta(true);
+    try {
+      const updated = await api.updateDocument(selectedDoc.id, patch);
+      setSelectedDoc(updated);
+      setDocuments(prev => prev.map(d => (d.id === updated.id ? updated : d)));
+    } catch (err: any) {
+      alert(err.message || 'Failed to update document metadata');
+    } finally {
+      setUpdatingMeta(false);
+    }
+  };
+
+  const handleReclassifyDoc = async () => {
+    if (!selectedDoc || isReadOnly) return;
+    setReclassifying(true);
+    try {
+      const updated = await api.reclassifyDocument(selectedDoc.id);
+      setSelectedDoc(updated);
+      setDocuments(prev => prev.map(d => (d.id === updated.id ? updated : d)));
+    } catch (err: any) {
+      alert(err.message || 'Failed to classify & extract keywords');
+    } finally {
+      setReclassifying(false);
     }
   };
 
@@ -385,9 +468,9 @@ export default function DocumentsPage() {
             padding: 14,
             background: 'rgba(7, 13, 24, 0.45)'
           }}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12, padding: '0 4px' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10, padding: '0 4px' }}>
               <span style={{ fontSize: 11, fontWeight: 700, color: '#64748b', textTransform: 'uppercase', letterSpacing: '0.08em' }}>
-                Uploaded Files ({documents.length})
+                Governance Repository ({documents.length})
               </span>
               <button 
                 onClick={loadDocs} 
@@ -398,6 +481,59 @@ export default function DocumentsPage() {
               </button>
             </div>
 
+            {/* Search & Filters */}
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginBottom: 12 }}>
+              <div style={{ position: 'relative' }}>
+                <Search size={13} style={{ position: 'absolute', left: 10, top: '50%', transform: 'translateY(-50%)', color: '#64748b' }} />
+                <input
+                  type="text"
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  placeholder="Search title or keywords..."
+                  className="input-field"
+                  style={{ height: 34, paddingLeft: 30, paddingRight: searchQuery ? 26 : 10, fontSize: 12, borderRadius: 8 }}
+                />
+                {searchQuery && (
+                  <button
+                    type="button"
+                    onClick={() => setSearchQuery('')}
+                    style={{ position: 'absolute', right: 6, top: '50%', transform: 'translateY(-50%)', background: 'transparent', border: 'none', color: '#94a3b8', cursor: 'pointer', display: 'flex', padding: 2 }}
+                    title="Clear search"
+                  >
+                    <X size={12} />
+                  </button>
+                )}
+              </div>
+
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6 }}>
+                <select
+                  value={categoryFilter}
+                  onChange={(e) => setCategoryFilter(e.target.value)}
+                  className="input-field"
+                  style={{ height: 30, fontSize: 11, padding: '0 8px', borderRadius: 7, cursor: 'pointer' }}
+                  title="Filter by SRS Document Category"
+                >
+                  <option value="all" style={{ background: '#0a1628' }}>All Categories</option>
+                  {DOCUMENT_CATEGORIES.map(cat => (
+                    <option key={cat} value={cat} style={{ background: '#0a1628' }}>{cat}</option>
+                  ))}
+                </select>
+
+                <select
+                  value={confidentialityFilter}
+                  onChange={(e) => setConfidentialityFilter(e.target.value)}
+                  className="input-field"
+                  style={{ height: 30, fontSize: 11, padding: '0 8px', borderRadius: 7, cursor: 'pointer' }}
+                  title="Filter by Confidentiality Tier"
+                >
+                  <option value="all" style={{ background: '#0a1628' }}>All Clearance</option>
+                  {Object.entries(CONFIDENTIALITY_TIERS).map(([key, meta]) => (
+                    <option key={key} value={key} style={{ background: '#0a1628' }}>{meta.label}</option>
+                  ))}
+                </select>
+              </div>
+            </div>
+
             {loading ? (
               [1, 2, 3].map(i => (
                 <div key={i} className="skeleton" style={{ height: 72, borderRadius: 12, marginBottom: 8 }} />
@@ -405,8 +541,19 @@ export default function DocumentsPage() {
             ) : documents.length === 0 ? (
               <div style={{ textAlign: 'center', padding: '48px 16px', color: '#64748b' }}>
                 <FileText size={36} style={{ margin: '0 auto 12px', opacity: 0.4 }} />
-                <p style={{ fontSize: 13, margin: 0 }}>No documents uploaded yet.</p>
-                {!isReadOnly && (
+                <p style={{ fontSize: 13, margin: 0 }}>
+                  {searchQuery || categoryFilter !== 'all' || confidentialityFilter !== 'all'
+                    ? 'No accessible documents match your filters.'
+                    : 'No documents uploaded yet.'}
+                </p>
+                {(searchQuery || categoryFilter !== 'all' || confidentialityFilter !== 'all') ? (
+                  <button
+                    onClick={() => { setSearchQuery(''); setCategoryFilter('all'); setConfidentialityFilter('all'); }}
+                    style={{ marginTop: 12, fontSize: 12, color: '#38bdf8', background: 'transparent', border: '1px solid rgba(56,189,248,0.3)', padding: '6px 12px', borderRadius: 8, cursor: 'pointer' }}
+                  >
+                    Clear filters
+                  </button>
+                ) : !isReadOnly && (
                   <button 
                     onClick={() => setShowUploadModal(true)}
                     style={{ marginTop: 12, fontSize: 12, color: '#f0d078', background: 'transparent', border: '1px dashed rgba(212,168,67,0.3)', padding: '6px 12px', borderRadius: 8, cursor: 'pointer' }}
@@ -457,10 +604,30 @@ export default function DocumentsPage() {
                           }}>
                             {doc.title || doc.filename}
                           </div>
-                          <div style={{ fontSize: 10.5, color: '#64748b', marginTop: 2, display: 'flex', gap: 6, alignItems: 'center' }}>
+                          <div style={{ fontSize: 10.5, color: '#64748b', marginTop: 2, display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
                             <span>{doc.file_type?.toUpperCase()}</span>
                             {doc.page_count && <span>· {doc.page_count} pgs</span>}
                             <span>· {new Date(doc.created_at).toLocaleDateString('en-IN', { day: 'numeric', month: 'short' })}</span>
+                          </div>
+                          <div style={{ display: 'flex', gap: 5, marginTop: 5, flexWrap: 'wrap', alignItems: 'center' }}>
+                            <span style={{ fontSize: 9.5, fontWeight: 600, padding: '1px 6px', borderRadius: 4, background: 'rgba(255,255,255,0.05)', color: '#cbd5e1', border: '1px solid rgba(255,255,255,0.08)' }}>
+                              {doc.category || 'Official Report'}
+                            </span>
+                            {(() => {
+                              const tierKey = (doc.confidentiality || 'internal').toLowerCase();
+                              const tierMeta = CONFIDENTIALITY_TIERS[tierKey] || CONFIDENTIALITY_TIERS.internal;
+                              return (
+                                <span style={{ fontSize: 9.5, fontWeight: 600, padding: '1px 6px', borderRadius: 4, background: tierMeta.bg, color: tierMeta.color, border: `1px solid ${tierMeta.border}`, display: 'inline-flex', alignItems: 'center', gap: 3 }}>
+                                  {(tierKey === 'confidential' || tierKey === 'restricted') && <Lock size={9} />}
+                                  {tierMeta.label}
+                                </span>
+                              );
+                            })()}
+                            {doc.ocr_applied && (
+                              <span style={{ fontSize: 9, fontWeight: 600, padding: '1px 5px', borderRadius: 4, background: 'rgba(139,92,246,0.14)', color: '#c4b5fd', border: '1px solid rgba(139,92,246,0.28)' }}>
+                                OCR
+                              </span>
+                            )}
                           </div>
                         </div>
                       </div>
@@ -531,8 +698,8 @@ export default function DocumentsPage() {
                 <h2 style={{ fontSize: 16, fontWeight: 700, color: '#f1f5f9', margin: 0 }}>
                   {selectedDoc.title || selectedDoc.filename}
                 </h2>
-                <div style={{ display: 'flex', gap: 12, marginTop: 4, alignItems: 'center' }}>
-                  <span style={{ fontSize: 11.5, color: '#94a3b8', background: 'rgba(255,255,255,0.05)', padding: '2px 8px', borderRadius: 6 }}>
+                <div style={{ display: 'flex', gap: 8, marginTop: 6, alignItems: 'center', flexWrap: 'wrap' }}>
+                  <span style={{ fontSize: 11, color: '#94a3b8', background: 'rgba(255,255,255,0.05)', padding: '2px 8px', borderRadius: 6 }}>
                     {selectedDoc.file_type?.toUpperCase()}
                   </span>
                   {selectedDoc.page_count && (
@@ -545,6 +712,66 @@ export default function DocumentsPage() {
                       💾 {(selectedDoc.file_size / (1024 * 1024)).toFixed(2)} MB
                     </span>
                   ) : null}
+
+                  {/* Document Category (Editable for non-leader) */}
+                  {!isReadOnly ? (
+                    <select
+                      value={selectedDoc.category || 'Official Report'}
+                      disabled={updatingMeta}
+                      onChange={(e) => handleUpdateDocMetadata({ category: e.target.value })}
+                      style={{
+                        fontSize: 11, fontWeight: 600, padding: '2px 8px', borderRadius: 6,
+                        background: 'rgba(255,255,255,0.05)', color: '#cbd5e1',
+                        border: '1px solid rgba(255,255,255,0.1)', cursor: 'pointer', outline: 'none'
+                      }}
+                      title="Document Category"
+                    >
+                      {DOCUMENT_CATEGORIES.map(cat => (
+                        <option key={cat} value={cat} style={{ background: '#0a1628' }}>{cat}</option>
+                      ))}
+                    </select>
+                  ) : (
+                    <span style={{ fontSize: 11, fontWeight: 600, padding: '2px 8px', borderRadius: 6, background: 'rgba(255,255,255,0.05)', color: '#cbd5e1' }}>
+                      {selectedDoc.category || 'Official Report'}
+                    </span>
+                  )}
+
+                  {/* Confidentiality Tier (Editable within role clearance) */}
+                  {(() => {
+                    const tierKey = (selectedDoc.confidentiality || 'internal').toLowerCase();
+                    const tierMeta = CONFIDENTIALITY_TIERS[tierKey] || CONFIDENTIALITY_TIERS.internal;
+                    const assignable = getAssignableConfidentialityTiers(currentUser?.role);
+                    return !isReadOnly ? (
+                      <select
+                        value={tierKey}
+                        disabled={updatingMeta}
+                        onChange={(e) => handleUpdateDocMetadata({ confidentiality: e.target.value })}
+                        style={{
+                          fontSize: 11, fontWeight: 600, padding: '2px 8px', borderRadius: 6,
+                          background: tierMeta.bg, color: tierMeta.color,
+                          border: `1px solid ${tierMeta.border}`, cursor: 'pointer', outline: 'none'
+                        }}
+                        title="Confidentiality & RBAC Clearance Tier"
+                      >
+                        {assignable.map(t => (
+                          <option key={t} value={t} style={{ background: '#0a1628', color: '#f1f5f9' }}>
+                            🔒 {CONFIDENTIALITY_TIERS[t].label}
+                          </option>
+                        ))}
+                      </select>
+                    ) : (
+                      <span style={{ fontSize: 11, fontWeight: 600, padding: '2px 8px', borderRadius: 6, background: tierMeta.bg, color: tierMeta.color, border: `1px solid ${tierMeta.border}`, display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                        <Lock size={10} /> {tierMeta.label}
+                      </span>
+                    );
+                  })()}
+
+                  {selectedDoc.ocr_applied && (
+                    <span style={{ fontSize: 10.5, fontWeight: 600, padding: '2px 8px', borderRadius: 6, background: 'rgba(139,92,246,0.14)', color: '#c4b5fd', border: '1px solid rgba(139,92,246,0.28)', display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                      <ScanText size={11} /> OCR Scanned
+                    </span>
+                  )}
+
                   <span style={{ 
                     fontSize: 10.5, fontWeight: 600, padding: '2px 8px', borderRadius: 20, 
                     background: statusColor(selectedDoc.status).bg, color: statusColor(selectedDoc.status).color,
@@ -556,6 +783,45 @@ export default function DocumentsPage() {
                     {selectedDoc.status}
                   </span>
                 </div>
+
+                {/* Keywords / Tags Strip */}
+                {(selectedDoc.keywords?.length > 0 || (isReady && !isReadOnly)) && (
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginTop: 8, flexWrap: 'wrap' }}>
+                    <Tag size={11} color="#64748b" />
+                    {(selectedDoc.keywords || []).map((kw: string, i: number) => (
+                      <button
+                        key={i}
+                        type="button"
+                        onClick={() => setSearchQuery(kw)}
+                        title={`Filter documents by keyword "${kw}"`}
+                        style={{
+                          fontSize: 10.5, padding: '2px 8px', borderRadius: 12,
+                          background: 'rgba(240,208,120,0.08)', color: '#f0d078',
+                          border: '1px solid rgba(240,208,120,0.2)', cursor: 'pointer'
+                        }}
+                      >
+                        {kw}
+                      </button>
+                    ))}
+                    {isReady && !isReadOnly && (
+                      <button
+                        type="button"
+                        onClick={handleReclassifyDoc}
+                        disabled={reclassifying}
+                        style={{
+                          fontSize: 10.5, padding: '2px 8px', borderRadius: 12,
+                          background: 'rgba(255,255,255,0.04)', color: '#94a3b8',
+                          border: '1px solid rgba(255,255,255,0.08)', cursor: 'pointer',
+                          display: 'inline-flex', alignItems: 'center', gap: 4
+                        }}
+                        title="Re-run AI Document Classification & Keyword Extraction"
+                      >
+                        {reclassifying ? <Loader2 size={10} style={{ animation: 'spin 1s linear infinite' }} /> : <Sparkles size={10} />}
+                        {selectedDoc.keywords?.length ? 'Refresh Tags' : 'Extract Keywords & Category'}
+                      </button>
+                    )}
+                  </div>
+                )}
               </div>
 
               <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
@@ -959,6 +1225,45 @@ export default function DocumentsPage() {
                   onChange={(e) => setUploadTitle(e.target.value)}
                   className="input-field"
                 />
+              </div>
+
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12, marginBottom: 16 }}>
+                <div>
+                  <label style={{ display: 'block', fontSize: 12, fontWeight: 600, color: '#94a3b8', marginBottom: 6 }}>
+                    Document Category (SRS)
+                  </label>
+                  <select
+                    value={uploadCategory}
+                    onChange={(e) => setUploadCategory(e.target.value)}
+                    className="input-field"
+                    style={{ cursor: 'pointer', fontSize: 12.5 }}
+                  >
+                    <option value="auto" style={{ background: '#0a1628', color: '#f0d078' }}>Auto-Classify via AI</option>
+                    {DOCUMENT_CATEGORIES.map(cat => (
+                      <option key={cat} value={cat} style={{ background: '#0a1628', color: '#fff' }}>
+                        {cat}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label style={{ display: 'block', fontSize: 12, fontWeight: 600, color: '#94a3b8', marginBottom: 6 }}>
+                    Confidentiality Clearance
+                  </label>
+                  <select
+                    value={uploadConfidentiality}
+                    onChange={(e) => setUploadConfidentiality(e.target.value)}
+                    className="input-field"
+                    style={{ cursor: 'pointer', fontSize: 12.5 }}
+                  >
+                    {getAssignableConfidentialityTiers(currentUser?.role).map(tier => (
+                      <option key={tier} value={tier} style={{ background: '#0a1628', color: '#fff' }}>
+                        {CONFIDENTIALITY_TIERS[tier].label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
               </div>
 
               <div style={{ marginBottom: 24 }}>

@@ -281,22 +281,48 @@ class ApiClient {
   }
 
   // ── Documents ──
-  async getDocuments() {
-    return this.request<any[]>('/api/documents/');
+  async getDocuments(params?: { search?: string; category?: string; confidentiality?: string }) {
+    const cleanParams: Record<string, string> = {};
+    if (params?.search?.trim()) cleanParams.search = params.search.trim();
+    if (params?.category && params.category !== 'all') cleanParams.category = params.category;
+    if (params?.confidentiality && params.confidentiality !== 'all') cleanParams.confidentiality = params.confidentiality;
+    const query = new URLSearchParams(cleanParams).toString();
+    return this.request<any[]>(`/api/documents/${query ? '?' + query : ''}`);
   }
 
   async getDocument(id: string) {
     return this.request<any>(`/api/documents/${id}`);
   }
 
-  async uploadDocument(file: File, title?: string, language: string = 'en') {
+  async uploadDocument(
+    file: File,
+    title?: string,
+    language: string = 'en',
+    category: string = 'auto',
+    confidentiality: string = 'internal'
+  ) {
     const formData = new FormData();
     formData.append('file', file);
     if (title) formData.append('title', title);
     formData.append('language', language);
+    formData.append('category', category || 'auto');
+    formData.append('confidentiality', confidentiality || 'internal');
     return this.request<any>('/api/documents/upload', {
       method: 'POST',
       body: formData,
+    });
+  }
+
+  async updateDocument(id: string, data: { title?: string; category?: string; confidentiality?: string; keywords?: string[] }) {
+    return this.request<any>(`/api/documents/${id}`, {
+      method: 'PUT',
+      body: data,
+    });
+  }
+
+  async reclassifyDocument(id: string) {
+    return this.request<any>(`/api/documents/${id}/reclassify`, {
+      method: 'POST',
     });
   }
 
