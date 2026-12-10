@@ -366,11 +366,13 @@ async def global_assistant_chat(
 ):
     """Ask questions across ALL authorized documents (RBAC-filtered global RAG assistant)."""
     try:
+        role_val = current_user.role.value if hasattr(current_user.role, "value") else str(current_user.role)
         allowed_tiers = get_allowed_confidentiality_levels(current_user.role)
         answer_data = await ask_global_document_question(
             question=request.question,
             language=request.language,
             allowed_confidentiality=allowed_tiers,
+            user_role=role_val,
         )
         log_action(
             db,

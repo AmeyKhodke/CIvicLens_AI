@@ -238,6 +238,7 @@ class DocumentChatRequest(BaseModel):
 class DocumentChatResponse(BaseModel):
     answer: str
     sources: List[dict] = Field(default_factory=list)
+    suggested_actions: List[dict] = Field(default_factory=list)
 
 
 # ── Chat ──

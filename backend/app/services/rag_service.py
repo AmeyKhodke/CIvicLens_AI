@@ -334,24 +334,89 @@ Direct Concise Answer:"""
     }
 
 
+def _build_navigation_suggestions(
+    question: str,
+    matched_docs: list,
+    matched_meetings: list,
+    user_role: str = "secretary",
+) -> list:
+    """Return clickable CivicLens navigation shortcuts relevant to the query and retrieved entities."""
+    q = (question or "").lower()
+    suggestions = []
+    seen_routes = set()
+
+    def add_nav(label: str, route: str, description: str = ""):
+        if route not in seen_routes:
+            seen_routes.add(route)
+            suggestions.append({"label": label, "route": route, "description": description})
+
+    # Specific retrieved documents
+    for d in matched_docs[:2]:
+        doc_id = d.metadata.get("document_id")
+        fname = d.metadata.get("filename") or d.metadata.get("title") or "Document"
+        if doc_id:
+            add_nav(f"Open {fname[:28]}", f"/documents/{doc_id}", "View summary & document Q&A")
+
+    # Module intent matches
+    if any(k in q for k in ("complaint", "grievance", "citizen", "issue", "ward", "water", "road", "escalation")):
+        add_nav("Citizen Complaints & Reports", "/reports", "Inspect, register & export complaints")
+
+    if any(k in q for k in ("scheme", "yojana", "budget", "beneficiar", "grant", "subsidy", "utilization")):
+        add_nav("Government Schemes Tracker", "/reports", "Review scheme progress & budget metrics")
+
+    if any(k in q for k in ("report", "export", "excel", "xlsx", "pdf", "docx", "analytics", "kpi")):
+        add_nav("Reports & Analytics Center", "/reports", "Download PDF, Word & Excel reports")
+
+    if any(k in q for k in ("meeting", "action", "decision", "mom", "minutes", "deadline", "transcript", "task")):
+        for m in matched_meetings[:1]:
+            add_nav(f"Open Meeting: {m.title[:24]}", f"/meetings/{m.id}", "View transcript, MoM & action items")
+        add_nav("All Meetings & Action Items", "/meetings", "Browse recordings, summaries & tasks")
+
+    if any(k in q for k in ("document", "policy", "circular", "notification", "legal", "upload", "ragas", "evaluation")):
+        add_nav("Document Intelligence", "/documents", "Search policies, summaries & RAGAS scores")
+
+    if user_role.lower() == "admin":
+        if any(k in q for k in ("audit", "log", "compliance", "security", "access denied")):
+            add_nav("Audit Trails", "/audit-logs", "Inspect immutable governance audit logs")
+        if any(k in q for k in ("user", "role", "rbac", "permission", "staff")):
+            add_nav("Users & RBAC", "/users", "Manage roles & system accounts")
+
+    if any(k in q for k in ("dashboard", "overview", "home", "pending")):
+        add_nav("Governance Dashboard", "/", "View pending tasks, alerts & KPIs")
+
+    return suggestions[:4]
+
+
 async def ask_global_document_question(
     question: str,
     language: str = "en",
     top_k: int = 8,
-    allowed_confidentiality: list = None
+    allowed_confidentiality: list = None,
+    user_role: str = "secretary",
 ) -> dict:
-    """Retrieve relevant chunks and summaries from ALL authorized documents in ChromaDB/DB."""
+    """Cross-module governance RAG: query authorized documents, meetings, action items, complaints, and schemes."""
     from app.database import SessionLocal
-    from app.models.models import Document, DocumentStatus
+    from app.models.models import (
+        ActionItem,
+        CitizenComplaint,
+        Document,
+        DocumentStatus,
+        GovernmentScheme,
+        Meeting,
+        Summary,
+    )
 
     allowed_tiers = {str(t).lower() for t in (allowed_confidentiality or ["public", "internal", "confidential", "restricted"])}
 
-    # 1. Fetch metadata & summaries of authorized READY documents
     doc_registry_text = ""
+    cross_module_sections = []
     allowed_doc_ids = set()
+    recent_meetings = []
+
     db = SessionLocal()
     try:
-        all_docs = db.query(Document).filter(Document.status == DocumentStatus.READY).all()
+        # 1. Authorized Documents & Policy Updates
+        all_docs = db.query(Document).filter(Document.status == DocumentStatus.READY).order_by(Document.created_at.desc()).all()
         authorized_docs = []
         for d in all_docs:
             tier = d.confidentiality.value if hasattr(d.confidentiality, "value") else str(d.confidentiality or "internal")
@@ -361,7 +426,7 @@ async def ask_global_document_question(
 
         if authorized_docs:
             doc_lines = []
-            for d in authorized_docs:
+            for d in authorized_docs[:15]:
                 size_kb = (d.file_size or 0) / 1024
                 size_str = f"{size_kb / 1024:.2f} MB" if size_kb >= 1024 else f"{size_kb:.1f} KB"
                 cat = getattr(d, "category", None) or "Official Report"
@@ -370,62 +435,114 @@ async def ask_global_document_question(
                     f"• Document: \"{d.title or d.filename}\" [{cat} | {tier.upper()}] ({d.file_type.upper()}, {d.page_count or 1} pages, {size_str})"
                 )
                 if d.summary:
-                    summary_clean = d.summary.replace("\n", " ")[:250] + "..."
+                    summary_clean = d.summary.replace("\n", " ")[:220] + "..."
                     doc_lines.append(f"  Summary Preview: {summary_clean}")
             doc_registry_text = "INDEXED GOVERNANCE DOCUMENTS OVERVIEW:\n" + "\n".join(doc_lines)
+
+        # 2. Meetings & Action Items
+        recent_meetings = db.query(Meeting).order_by(Meeting.date.desc()).limit(10).all()
+        if recent_meetings:
+            m_lines = []
+            for m in recent_meetings:
+                m_status = m.status.value if hasattr(m.status, "value") else str(m.status)
+                latest_sum = (
+                    db.query(Summary)
+                    .filter(Summary.meeting_id == m.id)
+                    .order_by(Summary.created_at.desc())
+                    .first()
+                )
+                dec_txt = ""
+                if latest_sum and isinstance(latest_sum.content, dict) and latest_sum.content.get("decisions"):
+                    dec_txt = " | Decisions: " + "; ".join(str(x) for x in latest_sum.content["decisions"][:3])
+                m_lines.append(
+                    f"• Meeting \"{m.title}\" ({str(m.date)[:10]}, Venue: {m.venue or m.platform or 'N/A'}, Status: {m_status}){dec_txt}"
+                )
+            cross_module_sections.append("RECENT MEETINGS & DECISIONS:\n" + "\n".join(m_lines))
+
+        action_rows = db.query(ActionItem).order_by(ActionItem.deadline.asc().nullslast()).limit(20).all()
+        if action_rows:
+            a_lines = [
+                f"• [{(a.status.value if hasattr(a.status, 'value') else str(a.status)).upper()} | {str(a.priority or 'medium').upper()}] "
+                f"{a.description} — Owner: {a.assigned_to or 'TBD'}, Deadline: {str(a.deadline)[:10] if a.deadline else 'N/A'}"
+                for a in action_rows
+            ]
+            cross_module_sections.append("ACTION ITEMS & PENDING TASKS:\n" + "\n".join(a_lines))
+
+        # 3. Citizen Complaints
+        complaints = db.query(CitizenComplaint).order_by(CitizenComplaint.created_at.desc()).limit(20).all()
+        if complaints:
+            c_lines = [
+                f"• {c.tracking_code} [{(c.status.value if hasattr(c.status, 'value') else str(c.status)).upper()} | {str(c.priority).upper()}]: "
+                f"{c.title} (Citizen: {c.citizen_name}, Ward: {c.ward_or_location or 'N/A'}, Dept: {c.department}, Assigned: {c.assigned_to or 'Unassigned'})"
+                for c in complaints
+            ]
+            cross_module_sections.append("CITIZEN COMPLAINTS REGISTER:\n" + "\n".join(c_lines))
+
+        # 4. Government Schemes
+        schemes = db.query(GovernmentScheme).order_by(GovernmentScheme.created_at.desc()).limit(20).all()
+        if schemes:
+            s_lines = [
+                f"• {s.scheme_code} \"{s.name}\" [{(s.status.value if hasattr(s.status, 'value') else str(s.status)).upper()} | Dept: {s.department}]: "
+                f"Budget Utilized Rs.{s.budget_utilized:,.0f} / Rs.{s.budget_allocated:,.0f}, Beneficiaries {s.beneficiaries_reached}/{s.target_beneficiaries}, Completion {s.completion_percent:.1f}%"
+                for s in schemes
+            ]
+            cross_module_sections.append("GOVERNMENT SCHEMES TRACKER:\n" + "\n".join(s_lines))
     except Exception as e:
-        logger.warning(f"Failed to fetch document registry for global chat: {e}")
+        logger.warning(f"Failed to fetch cross-module governance data for global chat: {e}")
     finally:
         db.close()
 
-    if not allowed_doc_ids:
+    # 5. Retrieve wider candidate vector pool and enforce document-clearance filtering
+    docs = []
+    if allowed_doc_ids:
+        try:
+            vector_db = get_chroma_db()
+            retriever = vector_db.as_retriever(search_kwargs={"k": max(top_k * 3, 20)})
+            raw_docs = retriever.invoke(question)
+            docs = [
+                d for d in (raw_docs or [])
+                if d.metadata.get("document_id") in allowed_doc_ids
+            ][:top_k]
+        except Exception as vec_err:
+            logger.warning(f"Vector search skipped in global assistant: {vec_err}")
+
+    if not docs and not doc_registry_text and not cross_module_sections:
         return {
-            "answer": "No accessible documents are available for your security clearance level, or no documents have finished processing yet.",
-            "sources": []
+            "answer": "No governance records (documents, meetings, complaints, or schemes) are available yet. Upload a document or create a meeting to begin.",
+            "sources": [],
+            "suggested_actions": _build_navigation_suggestions(question, [], [], user_role),
         }
 
-    # 2. Retrieve wider candidate vector pool and enforce document-clearance filtering
-    vector_db = get_chroma_db()
-    retriever = vector_db.as_retriever(search_kwargs={"k": max(top_k * 3, 20)})
-    raw_docs = retriever.invoke(question)
-    docs = [
-        d for d in (raw_docs or [])
-        if d.metadata.get("document_id") in allowed_doc_ids
-    ][:top_k]
-
-    if not docs and not doc_registry_text:
-        return {
-            "answer": "I could not find any accessible documents in the system. Please upload PDF, DOCX, or TXT documents in the Documents section first.",
-            "sources": []
-        }
-    
     # Context with document source info
     context_parts = []
     for i, doc in enumerate(docs):
         filename = doc.metadata.get("filename") or doc.metadata.get("title") or "Unknown Document"
         chunk_no = doc.metadata.get("chunk_index", i) + 1
         context_parts.append(f"--- Segment {i+1} [Source: {filename}, Chunk: {chunk_no}] ---\n{doc.page_content}")
-    
-    context = "\n\n".join(context_parts) if context_parts else "No specific text segments retrieved."
-    
-    # 3. Build Direct, High-Precision Prompt
+
+    doc_chunks_text = "\n\n".join(context_parts) if context_parts else "No specific document text chunks matched."
+    cross_module_text = "\n\n".join(cross_module_sections) if cross_module_sections else "No meeting/complaint/scheme rows recorded yet."
+
+    # 6. Build Multilingual Prompt across Documents + Governance Modules
     from app.services.summarization_service import LANGUAGE_NAMES
     lang_name = LANGUAGE_NAMES.get(language, "English")
 
     if language != "en":
         system_prompt = (
-            f"You are CivicLens AI — an elite multi-document governance intelligence assistant. "
-            f"Provide direct, high-impact, structured answers across all indexed documents strictly in {lang_name}.\n"
+            f"You are CivicLens AI — an elite cross-module governance intelligence assistant. "
+            f"Answer accurately across indexed documents, meetings, action items, citizen complaints, and government schemes strictly in {lang_name}.\n"
             f"Rules:\n"
-            f"1. Start directly with the structured points without filler intros like 'Based on the provided context...'.\n"
-            f"2. Use crisp bullet points, bold key-value badges, and clear section headers.\n"
-            f"3. If multiple documents are referenced, clearly attribute findings to each respective document.\n"
+            f"1. Start directly with structured findings without filler intros like 'Based on the provided context...'.\n"
+            f"2. Use crisp bullet points, bold labels, and clear section headers.\n"
+            f"3. Clearly cite exact document names, tracking codes (CMP-.../SCH-...), meeting titles, or deadlines when present.\n"
             f"4. Respond entirely in {lang_name}."
         )
         user_prompt = f"""{doc_registry_text}
 
-RETRIEVED GOVERNANCE CONTEXT ACROSS ALL DOCUMENTS:
-{context}
+{cross_module_text}
+
+RETRIEVED DOCUMENT EXCERPTS:
+{doc_chunks_text}
 
 USER QUESTION / INSTRUCTION:
 {question}
@@ -433,39 +550,40 @@ USER QUESTION / INSTRUCTION:
 Answer strictly in {lang_name}:"""
     else:
         system_prompt = (
-            "You are CivicLens AI — an elite multi-document governance intelligence assistant. "
-            "Provide direct, high-impact, structured answers across all indexed documents.\n"
+            "You are CivicLens AI — an elite cross-module governance intelligence assistant. "
+            "Answer accurately across indexed documents, meetings, action items, citizen complaints, and government schemes.\n"
             "Rules:\n"
-            "1. Start directly with the structured findings without conversational filler or boilerplate like 'Based on the provided context...'.\n"
+            "1. Start directly with structured findings without conversational filler or boilerplate.\n"
             "2. Use crisp bullet points, bold key-value labels, and clear section headers.\n"
-            "3. If multiple documents are mentioned, group or attribute findings clearly per document.\n"
-            "4. Keep the output precise, factual, and strictly relevant to what was asked."
+            "3. Clearly cite exact document names, tracking codes, meeting titles, and numerical metrics as they appear in the records.\n"
+            "4. If a module currently has zero records (e.g. 0 complaints logged), state that clearly rather than inventing entries."
         )
         user_prompt = f"""{doc_registry_text}
 
-RETRIEVED GOVERNANCE CONTEXT ACROSS ALL DOCUMENTS:
-{context}
+{cross_module_text}
+
+RETRIEVED DOCUMENT EXCERPTS:
+{doc_chunks_text}
 
 USER QUESTION / INSTRUCTION:
 {question}
 
 Structured Direct Answer:"""
 
-    # 4. Call LLM
     from app.services.summarization_service import _call_llm
     answer = await _call_llm(system_prompt, user_prompt)
-    
-    # 4. Format Sources
+
     sources = []
-    for i, doc in enumerate(docs):
+    for doc in docs:
         sources.append({
             "text": doc.page_content[:200] + "...",
             "filename": doc.metadata.get("filename", "Unknown"),
             "document_id": doc.metadata.get("document_id"),
             "relevance": "High"
         })
-        
+
     return {
         "answer": answer,
-        "sources": sources
+        "sources": sources,
+        "suggested_actions": _build_navigation_suggestions(question, docs, recent_meetings, user_role),
     }

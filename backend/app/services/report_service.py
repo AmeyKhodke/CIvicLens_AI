@@ -293,7 +293,18 @@ def stream_structured_pdf(
     except ImportError:
         raise HTTPException(status_code=500, detail="PDF library (fpdf2) is not installed")
 
-    font_path = next((p for p in _UNICODE_FONT_PATHS if os.path.exists(p)), None)
+    # Detect whether report content contains non-Latin scripts (e.g. Hindi/Marathi Devanagari)
+    def _has_non_latin(obj: Any) -> bool:
+        if obj is None:
+            return False
+        if isinstance(obj, (list, tuple)):
+            return any(_has_non_latin(x) for x in obj)
+        if isinstance(obj, dict):
+            return any(_has_non_latin(v) for v in obj.values())
+        return any(ord(ch) > 255 for ch in clean_report_text(str(obj)))
+
+    needs_indic_unicode = _has_non_latin(title) or _has_non_latin(subtitle) or _has_non_latin(kv_rows) or _has_non_latin(sections)
+    font_path = next((p for p in _UNICODE_FONT_PATHS if os.path.exists(p)), None) if needs_indic_unicode else None
     use_unicode = font_path is not None
     font_family = "CivicFont" if use_unicode else "Helvetica"
 
