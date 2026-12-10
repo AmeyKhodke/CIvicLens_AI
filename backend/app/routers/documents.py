@@ -278,7 +278,7 @@ async def upload_document(
     )
 
     if extracted_text and extracted_text.strip():
-        background_tasks.add_task(process_document_background, db_doc.id, extracted_text, category)
+        background_tasks.add_task(process_document_background, db_doc.id, extracted_text, "auto")
     else:
         db_doc.status = DocumentStatus.FAILED
         db_doc.summary = "No text could be extracted from the document (even after OCR attempt)."
@@ -392,6 +392,67 @@ async def global_assistant_chat(
     except Exception as e:
         logger.exception(f"Global assistant chat failed: {e}")
         raise HTTPException(status_code=500, detail=f"Assistant error: {str(e)}")
+
+
+@router.post("/auto-classify-all", response_model=List[DocumentOut])
+async def auto_classify_all_documents(
+    http_request: Request,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Automatically classify all authorized documents strictly from their text words & keywords."""
+    client_ip = get_client_ip(http_request)
+    role_val = current_user.role.value if hasattr(current_user.role, "value") else str(current_user.role)
+    if role_val == "leader":
+        raise HTTPException(status_code=403, detail="Public Leader role has read-only access.")
+
+    allowed_tiers = set(get_allowed_confidentiality_levels(current_user.role))
+    docs = db.query(Document).order_by(Document.created_at.desc()).all()
+    updated_docs: List[Document] = []
+    vector_db = None
+    try:
+        vector_db = get_chroma_db()
+    except Exception:
+        pass
+
+    for doc in docs:
+        doc_conf = doc.confidentiality.value if hasattr(doc.confidentiality, "value") else str(doc.confidentiality or "internal")
+        if doc_conf.lower() not in allowed_tiers:
+            continue
+
+        sample_text = (doc.summary or "") + "\n"
+        if vector_db is not None:
+            try:
+                chunks = vector_db.as_retriever(search_kwargs={"k": 6, "filter": {"document_id": doc.id}}).invoke(
+                    doc.title or doc.filename
+                )
+                sample_text += "\n".join(c.page_content for c in chunks)
+            except Exception:
+                pass
+
+        cat, kws = await classify_and_extract_keywords(
+            text=sample_text or (doc.title or doc.filename),
+            title=doc.title or doc.filename,
+            requested_category="auto",
+        )
+        doc.category = cat
+        doc.keywords = kws
+        updated_docs.append(doc)
+
+    db.commit()
+    for d in updated_docs:
+        db.refresh(d)
+
+    log_action(
+        db,
+        current_user.id,
+        "AUTO_RECLASSIFY_ALL",
+        "document",
+        None,
+        {"reclassified_count": len(updated_docs)},
+        ip_address=client_ip,
+    )
+    return updated_docs
 
 
 # ── Parameterized routes below ──

@@ -403,6 +403,12 @@ class ApiClient {
     });
   }
 
+  async reclassifyAllDocuments() {
+    return this.request<any[]>('/api/documents/auto-classify-all', {
+      method: 'POST',
+    });
+  }
+
   async chatWithDocument(documentId: string, question: string, language: string = 'en') {
     return this.request<any>(`/api/documents/${documentId}/chat`, {
       method: 'POST',

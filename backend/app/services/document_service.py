@@ -21,6 +21,8 @@ SRS_DOCUMENT_CATEGORIES = [
     "Notification",
     "Scheme Document",
     "Legal Document",
+    "Research & Technical",
+    "Academic & Coursework",
 ]
 
 _ocr_engine = None
@@ -67,40 +69,105 @@ def normalize_category(raw_category: Optional[str]) -> str:
         return "Scheme Document"
     if "legal" in lower or "act" in lower or "statut" in lower or "court" in lower or "ordinance" in lower or "law" in lower:
         return "Legal Document"
+    if "research" in lower or "technical" in lower or "paper" in lower or "experiment" in lower:
+        return "Research & Technical"
+    if "academic" in lower or "course" in lower or "syllabus" in lower or "student" in lower or "lecture" in lower:
+        return "Academic & Coursework"
     return "Official Report"
 
 
-def _heuristic_classify_and_keywords(text: str, title: str = "") -> Tuple[str, List[str]]:
-    """Deterministic fallback for document classification and keyword identification."""
-    combined = f"{title} {text[:6000]}".lower()
+def classify_by_document_words(text: str, title: str = "") -> Tuple[str, List[str], float]:
+    """
+    Classify a document strictly from its vocabulary & word frequencies (English + Devanagari).
+    Returns: (category, keywords, confidence_margin)
+    """
+    title_l = (title or "").lower()
+    # Combine head + tail so long multi-page documents reflect full content
+    raw_text = text or ""
+    if len(raw_text) > 25000:
+        body_sample = raw_text[:18000] + "\n" + raw_text[-7000:]
+    else:
+        body_sample = raw_text
+    body_l = body_sample.lower()
 
-    category_signals = {
-        "Government Policy": ["policy", "framework", "strategy", "national mission", "vision", "directive principles"],
-        "Circular": ["circular", "office memorandum", "memo", "directed to", "strict compliance", "hereby instructed"],
-        "Notification": ["notification", "gazette", "hereby notified", "public notice", "effective immediately", "applications invited"],
-        "Scheme Document": ["scheme", "yojana", "beneficiary", "beneficiaries", "eligibility", "subsidy", "grant", "pm-"],
-        "Legal Document": ["section", "act,", "act ", "clause", "statute", "constitution", "tribunal", "jurisdiction", "regulation"],
-        "Official Report": ["report", "audit", "cag", "findings", "expenditure", "fiscal", "survey", "assessment"],
+    # Weighted lexical rules: (strong_terms weight=3.5, supporting_terms weight=1.5)
+    lexicon = {
+        "Government Policy": (
+            ["national policy", "state policy", "policy framework", "strategic framework", "policy guideline", "standard operating procedure", "governance reform", "शासन धोरण", "राष्ट्रीय नीति", "धोरण"],
+            ["policy", "guideline", "guidelines", "framework", "roadmap", "vision", "mission", "directive", "initiative", "reforms", "नीति", "नियमावली"],
+        ),
+        "Circular": (
+            ["circular", "office memorandum", "office order", "hereby instructed", "strict compliance", "all heads of department", "departmental circular", "परिपत्रक", "शासन निर्णय", "कार्यालयीन आदेश"],
+            ["memo", "memorandum", "directed to", "compliance", "standing order", "instruction", "circulated", "undersigned", "आदेश", "ज्ञापन"],
+        ),
+        "Notification": (
+            ["notification", "official gazette", "extraordinary gazette", "hereby notified", "public notice", "tender notice", "recruitment notice", "अधिसूचना", "जाहीरनामा", "राजपत्र"],
+            ["gazette", "notified", "notice", "announcement", "inviting applications", "effective from", "press release", "corrigendum", "सूचना"],
+        ),
+        "Scheme Document": (
+            ["scheme", "yojana", "beneficiary", "beneficiaries", "eligibility criteria", "pradhan mantri", "mukhyamantri", "grant-in-aid", "योजना", "लाभार्थी", "पात्रता"],
+            ["subsidy", "grant", "welfare", "scholarship", "pension", "enrollment", "applicant", "disbursement", "target group", "pm-", "अनुदान"],
+        ),
+        "Legal Document": (
+            ["writ petition", "high court", "supreme court", "ordinance", "affidavit", "statute", "sub-section", "penal code", "memorandum of understanding", "अधिनियम", "न्यायालय"],
+            ["section", "clause", "act", "amendment", "tribunal", "jurisdiction", "regulation", "constitution", "plaintiff", "respondent", "contract", "agreement", "कायदा", "कलम"],
+        ),
+        "Research & Technical": (
+            ["abstract", "methodology", "proposed system", "experimental results", "benchmark", "neural network", "transformer", "procedia", "naacl", "ieee", "architecture", "accuracy"],
+            ["dataset", "algorithm", "pipeline", "embedding", "vector", "retrieval", "semantic", "training", "model", "classifier", "precision", "recall", "baseline", "evaluation", "latency"],
+        ),
+        "Academic & Coursework": (
+            ["course material", "mini-project", "mini project", "b.tech", "semester", "syllabus", "curriculum", "assignment", "sanijivani", "sanjivani", "college of engineering", "guidance of dr."],
+            ["course", "unit ii", "unit i", "faculty", "student", "students", "academic", "exam", "lecture", "definition", "tutorial", "homework", "plagiarism", "degree"],
+        ),
+        "Official Report": (
+            ["comptroller and auditor general", "audit report", "appropriation accounts", "state finances", "fiscal responsibility", "frbm", "cag", "महालेखापरीक्षक", "लेखापरीक्षण", "अहवाल", "राजकोषीय", "विनियोजन"],
+            ["audit", "expenditure", "fiscal", "revenue", "deficit", "savings", "excess", "treasury", "utilisation certificate", "annual report", "findings", "survey", "खर्च", "महसूल"],
+        ),
     }
 
-    best_cat = "Official Report"
-    best_hits = 0
-    for cat, terms in category_signals.items():
-        hits = sum(combined.count(t) for t in terms)
-        if hits > best_hits:
-            best_hits = hits
-            best_cat = cat
+    def _count_term(haystack: str, term: str) -> int:
+        # Word-boundary matching avoids substring false hits like 'act' inside 'impact'
+        if any(ord(c) > 255 for c in term):
+            return haystack.count(term)
+        pattern = r"(?<![a-z0-9])" + re.escape(term) + r"(?![a-z0-9])"
+        return len(re.findall(pattern, haystack))
+
+    scores = {}
+    for cat, (strong_terms, support_terms) in lexicon.items():
+        score = 0.0
+        for term in strong_terms:
+            score += _count_term(title_l, term) * 6.0
+            score += min(_count_term(body_l, term), 12) * 3.5
+        for term in support_terms:
+            score += _count_term(title_l, term) * 3.0
+            score += min(_count_term(body_l, term), 12) * 1.5
+        scores[cat] = score
+
+    ranked = sorted(scores.items(), key=lambda kv: kv[1], reverse=True)
+    best_cat, best_score = ranked[0]
+    second_score = ranked[1][1] if len(ranked) > 1 else 0.0
+    if best_score <= 0:
+        best_cat = "Official Report"
+    confidence_margin = round(best_score - second_score, 2)
 
     stopwords = {
         "the", "and", "for", "that", "with", "this", "from", "are", "was", "were", "have",
         "has", "had", "not", "but", "which", "will", "been", "shall", "such", "their", "also",
         "into", "than", "other", "more", "under", "about", "there", "these", "those", "page",
         "document", "government", "state", "department", "section", "year", "total", "report",
+        "used", "using", "based", "system", "data", "between", "each", "only", "when", "where",
+        "आहे", "आणि", "या", "मध्ये", "साठी", "किंवा", "येथे", "द्वारे", "करण्यात", "असून",
     }
-    words = re.findall(r"\b[a-zA-Z][a-zA-Z\-]{3,22}\b", f"{title} {text[:8000]}")
-    freq = Counter(w.lower() for w in words if w.lower() not in stopwords)
-    keywords = [word.title() for word, _ in freq.most_common(6)]
-    return best_cat, keywords
+    words = re.findall(r"[a-zA-Z\u0900-\u097f][a-zA-Z\u0900-\u097f\-]{2,24}", f"{title} {body_sample}")
+    freq = Counter(w.lower() for w in words if w.lower() not in stopwords and not w.isdigit())
+    keywords = [w if any(ord(c) > 255 for c in w) else w.title() for w, _ in freq.most_common(7)]
+    return best_cat, keywords, confidence_margin
+
+
+def _heuristic_classify_and_keywords(text: str, title: str = "") -> Tuple[str, List[str]]:
+    cat, kws, _ = classify_by_document_words(text, title)
+    return cat, kws
 
 
 async def classify_and_extract_keywords(
@@ -108,23 +175,22 @@ async def classify_and_extract_keywords(
     title: str = "",
     requested_category: Optional[str] = None,
 ) -> Tuple[str, List[str]]:
-    """Classify document into an SRS category and identify key governance keywords."""
-    preset = normalize_category(requested_category) if requested_category else "auto"
-    fallback_cat, fallback_keywords = _heuristic_classify_and_keywords(text, title)
-    final_category = fallback_cat if preset == "auto" else preset
+    """Classify document automatically from its words & extract governance/topic keywords."""
+    word_cat, word_keywords, margin = classify_by_document_words(text, title)
+    final_category = word_cat
 
     sample = (text or "")[:3500]
     try:
         from app.services.summarization_service import _call_llm
 
+        cats_list = ", ".join(f"'{c}'" for c in SRS_DOCUMENT_CATEGORIES)
         system_prompt = (
-            "You are a governance taxonomy classifier and keyword extractor. "
-            "Classify the document into EXACTLY ONE category from: "
-            "['Government Policy', 'Circular', 'Official Report', 'Notification', 'Scheme Document', 'Legal Document'] "
-            "and extract 5 to 7 concise, high-value topic keywords or statutory entities. "
+            "You are an automated document taxonomy classifier and keyword extractor. "
+            f"Classify the document strictly by its vocabulary and content into EXACTLY ONE category from: [{cats_list}] "
+            "and extract 5 to 7 concise topic keywords. "
             "Respond ONLY in valid JSON: {\"category\": \"...\", \"keywords\": [\"...\"]}."
         )
-        user_prompt = f"Title: {title}\n\nExcerpt:\n{sample}"
+        user_prompt = f"Title: {title}\nDetected Lexical Category Signal: {word_cat} (margin={margin})\n\nExcerpt:\n{sample}"
         raw = await _call_llm(system_prompt, user_prompt)
 
         clean = raw.strip()
@@ -136,7 +202,8 @@ async def classify_and_extract_keywords(
             clean = clean[:-3]
         parsed = json.loads(clean.strip())
 
-        if preset == "auto" and parsed.get("category"):
+        # Strong lexical margin trusts word-frequency classification directly; otherwise refine with LLM
+        if margin < 8.0 and parsed.get("category"):
             detected = normalize_category(parsed["category"])
             if detected != "auto":
                 final_category = detected
@@ -149,7 +216,7 @@ async def classify_and_extract_keywords(
     except Exception as exc:
         logger.warning(f"LLM classification/keyword extraction fallback used: {exc}")
 
-    return final_category, fallback_keywords
+    return final_category, word_keywords
 
 
 def _extract_ocr_text_for_pages(pdf_bytes: bytes, page_indices: List[int]) -> dict[int, str]:
@@ -284,6 +351,12 @@ async def save_and_extract_document(
             page_count = max(1, len(doc.paragraphs) // 10)
         else:
             raise ValueError(f"Unsupported file type: {ext}")
+
+        # Classify immediately from extracted document words before background AI task
+        if extracted_text and extracted_text.strip():
+            word_cat, word_kws, _ = classify_by_document_words(extracted_text, db_doc.title or db_doc.filename)
+            db_doc.category = word_cat
+            db_doc.keywords = word_kws
 
         db_doc.page_count = page_count
         db_doc.ocr_applied = ocr_applied

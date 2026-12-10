@@ -27,6 +27,8 @@ const DOCUMENT_CATEGORIES = [
   'Notification',
   'Scheme Document',
   'Legal Document',
+  'Research & Technical',
+  'Academic & Coursework',
 ];
 
 const CONFIDENTIALITY_TIERS: Record<string, { label: string; color: string; bg: string; border: string }> = {
@@ -84,6 +86,7 @@ export default function DocumentsPage() {
   const [confidentialityFilter, setConfidentialityFilter] = useState('all');
   const [updatingMeta, setUpdatingMeta] = useState(false);
   const [reclassifying, setReclassifying] = useState(false);
+  const [reclassifyingAll, setReclassifyingAll] = useState(false);
   
   // Delete state
   const [deletingId, setDeletingId] = useState<string | null>(null);
@@ -259,7 +262,7 @@ export default function DocumentsPage() {
         uploadFile,
         uploadTitle || uploadFile.name,
         uploadLang,
-        uploadCategory,
+        'auto',
         uploadConfidentiality
       );
       setShowUploadModal(false);
@@ -302,6 +305,19 @@ export default function DocumentsPage() {
       alert(err.message || 'Failed to classify & extract keywords');
     } finally {
       setReclassifying(false);
+    }
+  };
+
+  const handleReclassifyAll = async () => {
+    if (isReadOnly || reclassifyingAll) return;
+    setReclassifyingAll(true);
+    try {
+      await api.reclassifyAllDocuments();
+      await loadDocs();
+    } catch (err: any) {
+      alert(err.message || 'Failed to auto-classify documents');
+    } finally {
+      setReclassifyingAll(false);
     }
   };
 
@@ -487,13 +503,39 @@ export default function DocumentsPage() {
               <span style={{ fontSize: 11, fontWeight: 700, color: '#64748b', textTransform: 'uppercase', letterSpacing: '0.08em' }}>
                 Governance Repository ({documents.length})
               </span>
-              <button 
-                onClick={loadDocs} 
-                title="Refresh documents" 
-                style={{ background: 'transparent', border: 'none', color: '#64748b', cursor: 'pointer', display: 'flex', alignItems: 'center' }}
-              >
-                <RefreshCw size={13} />
-              </button>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                {!isReadOnly && documents.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={handleReclassifyAll}
+                    disabled={reclassifyingAll}
+                    title="Auto-classify all documents from their text words"
+                    style={{
+                      background: 'rgba(240,208,120,0.08)',
+                      border: '1px solid rgba(240,208,120,0.22)',
+                      color: '#f0d078',
+                      cursor: 'pointer',
+                      fontSize: 10,
+                      fontWeight: 600,
+                      padding: '2px 7px',
+                      borderRadius: 6,
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: 4,
+                    }}
+                  >
+                    {reclassifyingAll ? <Loader2 size={10} style={{ animation: 'spin 1s linear infinite' }} /> : <Sparkles size={10} />}
+                    Auto-Classify
+                  </button>
+                )}
+                <button 
+                  onClick={loadDocs} 
+                  title="Refresh documents" 
+                  style={{ background: 'transparent', border: 'none', color: '#64748b', cursor: 'pointer', display: 'flex', alignItems: 'center' }}
+                >
+                  <RefreshCw size={13} />
+                </button>
+              </div>
             </div>
 
             {/* Search & Filters */}
@@ -728,28 +770,17 @@ export default function DocumentsPage() {
                     </span>
                   ) : null}
 
-                  {/* Document Category (Editable for non-leader) */}
-                  {!isReadOnly ? (
-                    <select
-                      value={selectedDoc.category || 'Official Report'}
-                      disabled={updatingMeta}
-                      onChange={(e) => handleUpdateDocMetadata({ category: e.target.value })}
-                      style={{
-                        fontSize: 11, fontWeight: 600, padding: '2px 8px', borderRadius: 6,
-                        background: 'rgba(255,255,255,0.05)', color: '#cbd5e1',
-                        border: '1px solid rgba(255,255,255,0.1)', cursor: 'pointer', outline: 'none'
-                      }}
-                      title="Document Category"
-                    >
-                      {DOCUMENT_CATEGORIES.map(cat => (
-                        <option key={cat} value={cat} style={{ background: '#0a1628' }}>{cat}</option>
-                      ))}
-                    </select>
-                  ) : (
-                    <span style={{ fontSize: 11, fontWeight: 600, padding: '2px 8px', borderRadius: 6, background: 'rgba(255,255,255,0.05)', color: '#cbd5e1' }}>
-                      {selectedDoc.category || 'Official Report'}
-                    </span>
-                  )}
+                  {/* Auto-Classified Category Badge (derived automatically from document words) */}
+                  <span
+                    style={{
+                      fontSize: 11, fontWeight: 600, padding: '2px 8px', borderRadius: 6,
+                      background: 'rgba(56,189,248,0.1)', color: '#7dd3fc',
+                      border: '1px solid rgba(56,189,248,0.25)', display: 'inline-flex', alignItems: 'center', gap: 4
+                    }}
+                    title="Automatically classified from document words & keywords"
+                  >
+                    <Sparkles size={10} /> {selectedDoc.category || 'Official Report'}
+                  </span>
 
                   {/* Confidentiality Tier (Editable within role clearance) */}
                   {(() => {
@@ -1258,21 +1289,14 @@ export default function DocumentsPage() {
               <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12, marginBottom: 16 }}>
                 <div>
                   <label style={{ display: 'block', fontSize: 12, fontWeight: 600, color: '#94a3b8', marginBottom: 6 }}>
-                    Document Category (SRS)
+                    Document Classification
                   </label>
-                  <select
-                    value={uploadCategory}
-                    onChange={(e) => setUploadCategory(e.target.value)}
+                  <div
                     className="input-field"
-                    style={{ cursor: 'pointer', fontSize: 12.5 }}
+                    style={{ fontSize: 12, color: '#f0d078', display: 'flex', alignItems: 'center', gap: 6, background: 'rgba(212,168,67,0.08)', borderColor: 'rgba(212,168,67,0.25)' }}
                   >
-                    <option value="auto" style={{ background: '#0a1628', color: '#f0d078' }}>Auto-Classify via AI</option>
-                    {DOCUMENT_CATEGORIES.map(cat => (
-                      <option key={cat} value={cat} style={{ background: '#0a1628', color: '#fff' }}>
-                        {cat}
-                      </option>
-                    ))}
-                  </select>
+                    <Sparkles size={13} /> Auto-Classified from Words
+                  </div>
                 </div>
 
                 <div>
