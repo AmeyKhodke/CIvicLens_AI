@@ -32,20 +32,22 @@ export default function ReportsCenterPage() {
   const [errorMsg, setErrorMsg] = useState('');
   const [activeSection, setActiveSection] = useState<'complaints' | 'schemes'>('complaints');
 
-  // Create modals
+  // Create & Triage modals
   const [showComplaintModal, setShowComplaintModal] = useState(false);
   const [showSchemeModal, setShowSchemeModal] = useState(false);
+  const [triageComplaint, setTriageComplaint] = useState<any>(null);
+  const [triageForm, setTriageForm] = useState({ status: 'in_progress', assigned_to: '', resolution_notes: '' });
   const [saving, setSaving] = useState(false);
 
   const [complaintForm, setComplaintForm] = useState({
     citizen_name: '',
     contact: '',
     ward_or_location: '',
-    department: 'Public Works & Water',
-    category: 'Infrastructure',
+    department: 'auto',
+    category: 'auto',
     title: '',
     description: '',
-    priority: 'medium',
+    priority: 'auto',
     assigned_to: '',
   });
 
@@ -130,16 +132,31 @@ export default function ReportsCenterPage() {
         citizen_name: '',
         contact: '',
         ward_or_location: '',
-        department: 'Public Works & Water',
-        category: 'Infrastructure',
+        department: 'auto',
+        category: 'auto',
         title: '',
         description: '',
-        priority: 'medium',
+        priority: 'auto',
         assigned_to: '',
       });
       await loadData();
     } catch (err: any) {
       alert(err.message || 'Failed to register complaint');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleSaveTriage = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!triageComplaint) return;
+    setSaving(true);
+    try {
+      await api.updateComplaint(triageComplaint.id, triageForm);
+      setTriageComplaint(null);
+      await loadData();
+    } catch (err: any) {
+      alert(err.message || 'Failed to save resolution update');
     } finally {
       setSaving(false);
     }
@@ -385,7 +402,9 @@ export default function ReportsCenterPage() {
                       <td style={{ padding: '12px 16px', fontFamily: 'monospace', color: '#f0d078', fontWeight: 700 }}>{c.tracking_code}</td>
                       <td style={{ padding: '12px 16px' }}>
                         <div style={{ fontWeight: 600, color: '#f1f5f9' }}>{c.title}</div>
-                        <div style={{ fontSize: 11.5, color: '#94a3b8' }}>{c.citizen_name} {c.assigned_to ? `· Assigned: ${c.assigned_to}` : ''}</div>
+                        <div style={{ fontSize: 11.5, color: '#94a3b8' }}>
+                          {c.citizen_name} · <span style={{ color: '#38bdf8' }}>{c.category || 'Public Service'}</span> {c.assigned_to ? `· Officer: ${c.assigned_to}` : ''}
+                        </div>
                       </td>
                       <td style={{ padding: '12px 16px', color: '#cbd5e1', fontSize: 12.5 }}>
                         <div>{c.department}</div>
@@ -396,17 +415,34 @@ export default function ReportsCenterPage() {
                       </td>
                       <td style={{ padding: '12px 16px' }}>
                         {!isReadOnly ? (
-                          <select
-                            className="input-field"
-                            value={c.status}
-                            onChange={e => handleUpdateComplaintStatus(c.id, e.target.value)}
-                            style={{ fontSize: 12, padding: '4px 8px', width: 135 }}
-                          >
-                            <option value="pending">Pending</option>
-                            <option value="in_progress">In Progress</option>
-                            <option value="resolved">Resolved</option>
-                            <option value="escalated">Escalated</option>
-                          </select>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                            <select
+                              className="input-field"
+                              value={c.status}
+                              onChange={e => handleUpdateComplaintStatus(c.id, e.target.value)}
+                              style={{ fontSize: 12, padding: '4px 8px', width: 125 }}
+                            >
+                              <option value="pending">Pending</option>
+                              <option value="in_progress">In Progress</option>
+                              <option value="resolved">Resolved</option>
+                              <option value="escalated">Escalated</option>
+                            </select>
+                            <button
+                              type="button"
+                              className="btn-secondary"
+                              onClick={() => {
+                                setTriageComplaint(c);
+                                setTriageForm({
+                                  status: c.status || 'in_progress',
+                                  assigned_to: c.assigned_to || '',
+                                  resolution_notes: c.resolution_notes || '',
+                                });
+                              }}
+                              style={{ fontSize: 11.5, padding: '4px 9px' }}
+                            >
+                              Assign / Note
+                            </button>
+                          </div>
                         ) : (
                           <span style={{ textTransform: 'uppercase', fontSize: 11.5, fontWeight: 700, color: c.status === 'resolved' ? '#34d399' : '#f0d078' }}>
                             {c.status}
@@ -506,8 +542,9 @@ export default function ReportsCenterPage() {
                 <input className="input-field" placeholder="Ward / Location" value={complaintForm.ward_or_location} onChange={e => setComplaintForm({ ...complaintForm, ward_or_location: e.target.value })} />
               </div>
               <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
-                <input className="input-field" placeholder="Department" value={complaintForm.department} onChange={e => setComplaintForm({ ...complaintForm, department: e.target.value })} />
+                <input className="input-field" placeholder="Department ('auto' for AI routing)" value={complaintForm.department} onChange={e => setComplaintForm({ ...complaintForm, department: e.target.value })} />
                 <select className="input-field" value={complaintForm.priority} onChange={e => setComplaintForm({ ...complaintForm, priority: e.target.value })}>
+                  <option value="auto">Auto-Detect Priority (AI)</option>
                   <option value="low">Low Priority</option>
                   <option value="medium">Medium Priority</option>
                   <option value="high">High Priority</option>
@@ -520,6 +557,39 @@ export default function ReportsCenterPage() {
                 <button type="button" className="btn-secondary" onClick={() => setShowComplaintModal(false)} style={{ flex: 1 }}>Cancel</button>
                 <button type="submit" className="btn-primary" disabled={saving} style={{ flex: 2 }}>
                   {saving ? 'Saving...' : 'Save Complaint'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Modal: Assign Officer & Resolution Note */}
+      {triageComplaint && (
+        <div
+          style={{ position: 'fixed', inset: 0, zIndex: 200, background: 'rgba(2,6,23,0.75)', backdropFilter: 'blur(6px)', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 20 }}
+          onClick={() => setTriageComplaint(null)}
+        >
+          <div className="glass-card" style={{ width: 500, maxWidth: '100%', padding: 26, borderRadius: 18 }} onClick={e => e.stopPropagation()}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 14 }}>
+              <h2 style={{ fontSize: 17, fontWeight: 700, color: '#f0d078', margin: 0 }}>
+                Update Grievance ({triageComplaint.tracking_code})
+              </h2>
+              <button onClick={() => setTriageComplaint(null)} style={{ background: 'transparent', border: 'none', color: '#94a3b8', cursor: 'pointer' }}><X size={18} /></button>
+            </div>
+            <form onSubmit={handleSaveTriage} style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+              <select className="input-field" value={triageForm.status} onChange={e => setTriageForm({ ...triageForm, status: e.target.value })}>
+                <option value="pending">Pending</option>
+                <option value="in_progress">In Progress</option>
+                <option value="resolved">Resolved</option>
+                <option value="escalated">Escalated</option>
+              </select>
+              <input className="input-field" placeholder="Assign Officer Name / Designation" value={triageForm.assigned_to} onChange={e => setTriageForm({ ...triageForm, assigned_to: e.target.value })} />
+              <textarea className="input-field" placeholder="Official Resolution Notes (visible to citizen on tracking)" rows={3} value={triageForm.resolution_notes} onChange={e => setTriageForm({ ...triageForm, resolution_notes: e.target.value })} />
+              <div style={{ display: 'flex', gap: 10, marginTop: 6 }}>
+                <button type="button" className="btn-secondary" onClick={() => setTriageComplaint(null)} style={{ flex: 1 }}>Cancel</button>
+                <button type="submit" className="btn-primary" disabled={saving} style={{ flex: 2 }}>
+                  {saving ? 'Updating...' : 'Save Update'}
                 </button>
               </div>
             </form>

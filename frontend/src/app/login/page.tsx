@@ -2,7 +2,7 @@
 
 import { useState, useEffect } from 'react';
 import { useRouter } from 'next/navigation';
-import api, { getAuthToken, setAuthToken } from '@/lib/api';
+import api, { getAuthToken, getTokenRole, setAuthToken } from '@/lib/api';
 import {
   ShieldCheck,
   Lock,
@@ -44,7 +44,7 @@ export default function LoginPage() {
   useEffect(() => {
     const token = getAuthToken();
     if (token) {
-      router.replace('/');
+      router.replace(getTokenRole() === 'citizen' ? '/citizen' : '/');
       return;
     }
     setCheckingSession(false);
@@ -58,7 +58,8 @@ export default function LoginPage() {
     try {
       const res = await api.login(loginForm.username, loginForm.password);
       setAuthToken(res.access_token);
-      router.replace('/');
+      const roleVal = res?.user?.role?.toLowerCase();
+      router.replace(roleVal === 'citizen' ? '/citizen' : '/');
     } catch (err: any) {
       setAuthError(err.message || 'Login failed. Please check credentials.');
       setAuthLoading(false);
@@ -439,6 +440,27 @@ export default function LoginPage() {
             </div>
           </form>
         )}
+
+        {/* Citizen Grievance Portal Link */}
+        <div style={{ marginTop: 18, textAlign: 'center' }}>
+          <button
+            type="button"
+            onClick={() => router.push('/citizen/login')}
+            style={{
+              width: '100%',
+              padding: '10px 14px',
+              borderRadius: 10,
+              background: 'rgba(16,185,129,0.08)',
+              border: '1px solid rgba(16,185,129,0.25)',
+              color: '#34d399',
+              fontSize: 12.5,
+              fontWeight: 600,
+              cursor: 'pointer',
+            }}
+          >
+            Public Citizen? Open Citizen Grievance Portal →
+          </button>
+        </div>
 
         {/* Security Compliance Footnote */}
         <div style={{

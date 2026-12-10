@@ -3,7 +3,7 @@
 import { useState, useEffect } from 'react';
 import Link from 'next/link';
 import { usePathname, useRouter } from 'next/navigation';
-import { LayoutDashboard, FileText, Video, Bot, Users, LogOut, ShieldCheck, Crown, Building2, ScrollText, FileSpreadsheet } from 'lucide-react';
+import { LayoutDashboard, FileText, Video, Bot, Users, LogOut, ShieldCheck, Crown, Building2, ScrollText, FileSpreadsheet, MessageSquareWarning, UserCheck } from 'lucide-react';
 import api, { getAuthToken } from '@/lib/api';
 
 const ROLE_INFO: Record<string, { label: string; color: string; bg: string; icon: any }> = {
@@ -11,6 +11,7 @@ const ROLE_INFO: Record<string, { label: string; color: string; bg: string; icon
   dept_head: { label: 'Dept Head', color: '#818cf8', bg: 'rgba(99,102,241,0.15)', icon: Building2 },
   secretary: { label: 'Secretary', color: '#38bdf8', bg: 'rgba(14,165,233,0.15)', icon: FileText },
   leader: { label: 'Public Leader (Read-Only)', color: '#10b981', bg: 'rgba(16,185,129,0.15)', icon: ShieldCheck },
+  citizen: { label: 'Citizen Portal', color: '#34d399', bg: 'rgba(16,185,129,0.15)', icon: UserCheck },
 };
 
 export default function Sidebar() {
@@ -39,24 +40,31 @@ export default function Sidebar() {
   };
 
   const handleLogout = async () => {
+    const wasCitizen = user?.role?.toLowerCase() === 'citizen';
     await api.logout();
     setUser(null);
-    router.replace('/login');
+    router.replace(wasCitizen ? '/citizen/login' : '/login');
   };
 
-  const isAdmin = user?.role?.toLowerCase() === 'admin';
+  const roleLower = user?.role?.toLowerCase();
+  const isAdmin = roleLower === 'admin';
+  const isCitizen = roleLower === 'citizen';
 
-  const navItems = [
-    { name: 'Dashboard', href: '/', icon: LayoutDashboard },
-    { name: 'Documents', href: '/documents', icon: FileText },
-    { name: 'Meetings', href: '/meetings', icon: Video },
-    { name: 'AI Assistant', href: '/assistant', icon: Bot },
-    { name: 'Reports Center', href: '/reports', icon: FileSpreadsheet },
-    ...(isAdmin ? [
-      { name: 'Users & RBAC', href: '/users', icon: Users },
-      { name: 'Audit Trails', href: '/audit-logs', icon: ScrollText },
-    ] : []),
-  ];
+  const navItems = isCitizen
+    ? [
+        { name: 'Citizen Grievances', href: '/citizen', icon: MessageSquareWarning },
+      ]
+    : [
+        { name: 'Dashboard', href: '/', icon: LayoutDashboard },
+        { name: 'Documents', href: '/documents', icon: FileText },
+        { name: 'Meetings', href: '/meetings', icon: Video },
+        { name: 'AI Assistant', href: '/assistant', icon: Bot },
+        { name: 'Reports Center', href: '/reports', icon: FileSpreadsheet },
+        ...(isAdmin ? [
+          { name: 'Users & RBAC', href: '/users', icon: Users },
+          { name: 'Audit Trails', href: '/audit-logs', icon: ScrollText },
+        ] : []),
+      ];
 
   const roleMeta = ROLE_INFO[user?.role?.toLowerCase()] || ROLE_INFO['secretary'];
   const RoleIcon = roleMeta.icon;

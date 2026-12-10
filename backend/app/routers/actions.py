@@ -5,10 +5,10 @@ from typing import List
 from app.database import get_db
 from app.models.models import ActionItem, ActionStatus, Meeting, User
 from app.schemas import ActionItemOut, ActionItemUpdate
-from app.middleware.auth import get_current_user
+from app.middleware.auth import get_current_user, require_government_staff
 from app.middleware.audit import log_action
 
-router = APIRouter(tags=["Action Items"])
+router = APIRouter(tags=["Action Items"], dependencies=[Depends(require_government_staff)])
 
 
 @router.get("/meetings/{meeting_id}/actions", response_model=List[ActionItemOut])

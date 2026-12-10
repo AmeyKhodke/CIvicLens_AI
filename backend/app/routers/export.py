@@ -7,11 +7,11 @@ from sqlalchemy.orm import Session
 from app.database import get_db
 from app.models.models import Meeting, Summary, ActionItem, User
 from app.schemas import ExportRequest
-from app.middleware.auth import get_current_user
+from app.middleware.auth import get_current_user, require_government_staff
 from app.middleware.audit import log_action
 from app.services.report_service import stream_excel_workbook, stream_structured_pdf, utc_stamp
 
-router = APIRouter(prefix="/meetings", tags=["Export"])
+router = APIRouter(prefix="/meetings", tags=["Export"], dependencies=[Depends(require_government_staff)])
 
 
 def _pdf_safe(text: str) -> str:

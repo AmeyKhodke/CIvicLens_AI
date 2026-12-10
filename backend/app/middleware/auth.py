@@ -73,6 +73,17 @@ def require_role(*allowed_roles: UserRole):
     return role_checker
 
 
+async def require_government_staff(current_user: User = Depends(get_current_user)) -> User:
+    """Block public CITIZEN accounts from accessing internal government APIs."""
+    role_val = current_user.role.value if hasattr(current_user.role, "value") else str(current_user.role)
+    if role_val.lower() == UserRole.CITIZEN.value:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Access denied: Citizen accounts cannot access confidential government modules."
+        )
+    return current_user
+
+
 # ── Confidentiality RBAC Matrix ──
 
 ROLE_CLEARANCE_LEVELS = {
@@ -80,6 +91,7 @@ ROLE_CLEARANCE_LEVELS = {
     UserRole.DEPT_HEAD: ["public", "internal", "confidential", "restricted"],
     UserRole.LEADER: ["public", "internal", "confidential"],
     UserRole.SECRETARY: ["public", "internal"],
+    UserRole.CITIZEN: [],
 }
 
 
@@ -89,8 +101,8 @@ def get_allowed_confidentiality_levels(role: UserRole) -> list[str]:
         try:
             role = UserRole(role.lower())
         except ValueError:
-            return ["public", "internal"]
-    return ROLE_CLEARANCE_LEVELS.get(role, ["public", "internal"])
+            return []
+    return ROLE_CLEARANCE_LEVELS.get(role, [])
 
 
 def has_confidentiality_clearance(user: User, doc_confidentiality) -> bool:

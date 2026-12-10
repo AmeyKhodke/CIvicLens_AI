@@ -3,16 +3,18 @@
 import { useState, useEffect } from 'react';
 import { usePathname, useRouter } from 'next/navigation';
 import Sidebar from "./Sidebar";
-import { clearAuthToken, getAuthToken } from "@/lib/api";
+import { clearAuthToken, getAuthToken, getTokenRole } from "@/lib/api";
 
-const PUBLIC_ROUTES = ['/login'];
+const PUBLIC_ROUTES = ['/login', '/citizen/login'];
 
 export default function MainLayout({ children }: { children: React.ReactNode }) {
   const [mounted, setMounted] = useState(false);
   const [isAuthenticated, setIsAuthenticated] = useState<boolean>(false);
+  const [userRole, setUserRole] = useState<string | null>(null);
   const pathname = usePathname();
   const router = useRouter();
   const isPublicRoute = PUBLIC_ROUTES.includes(pathname);
+  const isCitizenRoute = pathname.startsWith('/citizen');
 
   useEffect(() => {
     setMounted(true);
@@ -20,12 +22,26 @@ export default function MainLayout({ children }: { children: React.ReactNode }) 
     const syncAuth = () => {
       const token = getAuthToken();
       const authed = !!token;
+      const role = getTokenRole();
       setIsAuthenticated(authed);
+      setUserRole(role);
 
       if (!authed && !isPublicRoute) {
-        router.replace('/login');
-      } else if (authed && isPublicRoute) {
-        router.replace('/');
+        router.replace(isCitizenRoute ? '/citizen/login' : '/login');
+        return;
+      }
+      if (authed) {
+        if (role === 'citizen') {
+          if (pathname !== '/citizen') {
+            router.replace('/citizen');
+          }
+        } else {
+          if (isPublicRoute) {
+            router.replace('/');
+          } else if (pathname === '/citizen') {
+            router.replace('/reports');
+          }
+        }
       }
     };
 
@@ -38,10 +54,11 @@ export default function MainLayout({ children }: { children: React.ReactNode }) 
     const resetIdleTimer = () => {
       if (idleTimer) clearTimeout(idleTimer);
       if (getAuthToken()) {
+        const curRole = getTokenRole();
         idleTimer = setTimeout(() => {
           clearAuthToken();
           alert('Security Alert: Your session timed out due to 30 minutes of inactivity.');
-          router.replace('/login');
+          router.replace(curRole === 'citizen' ? '/citizen/login' : '/login');
         }, IDLE_TIMEOUT_MS);
       }
     };
@@ -59,7 +76,7 @@ export default function MainLayout({ children }: { children: React.ReactNode }) 
       window.removeEventListener('storage', syncAuth);
       window.removeEventListener('auth-change', syncAuth);
     };
-  }, [pathname, isPublicRoute, router]);
+  }, [pathname, isPublicRoute, isCitizenRoute, router]);
 
   // Before mounting, do not flash protected dashboard UI
   if (!mounted) {
@@ -69,7 +86,7 @@ export default function MainLayout({ children }: { children: React.ReactNode }) 
     return <div style={{ background: '#0a1628', minHeight: '100vh' }} />;
   }
 
-  // If user is not authenticated and trying to access a protected page, show loading while redirecting to /login
+  // Unauthenticated access to protected route
   if (!isAuthenticated && !isPublicRoute) {
     return (
       <div style={{ background: '#0a1628', minHeight: '100vh', display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#94a3b8' }}>
@@ -81,21 +98,30 @@ export default function MainLayout({ children }: { children: React.ReactNode }) 
     );
   }
 
-  // Dedicated unauthenticated route (/login)
+  // Dedicated unauthenticated route (/login or /citizen/login)
   if (!isAuthenticated && isPublicRoute) {
     return <>{children}</>;
   }
 
-  // Authenticated user on /login while redirecting to /
-  if (isAuthenticated && isPublicRoute) {
+  // Block confidential government pages from CITIZEN role immediately while redirecting
+  if (isAuthenticated && userRole === 'citizen' && pathname !== '/citizen') {
     return (
       <div style={{ background: '#0a1628', minHeight: '100vh', display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#94a3b8' }}>
-        <p style={{ fontSize: 14 }}>Redirecting to dashboard...</p>
+        <p style={{ fontSize: 14 }}>Redirecting to Citizen Grievance Portal...</p>
       </div>
     );
   }
 
-  // Dashboard layout for authenticated users
+  // Authenticated user on /login or /citizen/login while redirecting
+  if (isAuthenticated && isPublicRoute) {
+    return (
+      <div style={{ background: '#0a1628', minHeight: '100vh', display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#94a3b8' }}>
+        <p style={{ fontSize: 14 }}>Redirecting to workspace...</p>
+      </div>
+    );
+  }
+
+  // Dashboard layout for authenticated users (Sidebar automatically isolates Citizen links)
   return (
     <div style={{ display: 'flex', height: '100vh', overflow: 'hidden' }}>
       <Sidebar />

@@ -6,7 +6,7 @@ from sqlalchemy.orm import Session
 from app.database import get_db
 from app.models.models import User, UserRole
 from app.schemas import (
-    LoginRequest, RegisterRequest, TokenResponse, UserOut,
+    LoginRequest, RegisterRequest, CitizenRegisterRequest, TokenResponse, UserOut,
     ForgotPasswordRequest, ResetPasswordRequest,
     AdminCreateUserRequest, UserUpdateRequest, AdminResetPasswordRequest
 )
@@ -28,6 +28,8 @@ def parse_user_role(role_str: str) -> UserRole:
         return UserRole.DEPT_HEAD
     if r in ("leader", "public_leader", "minister"):
         return UserRole.LEADER
+    if r in ("citizen", "public_citizen"):
+        return UserRole.CITIZEN
     return UserRole.SECRETARY
 
 
@@ -63,14 +65,16 @@ async def register(req: RegisterRequest, db: Session = Depends(get_db)):
         raise HTTPException(status_code=400, detail="Email already registered")
 
     role_enum = parse_user_role(req.role)
+    if role_enum == UserRole.ADMIN:
+        raise HTTPException(status_code=403, detail="Admin accounts must be provisioned by an administrator.")
 
     user = User(
         username=req.username.strip(),
         email=req.email.strip().lower(),
         hashed_password=hash_password(req.password),
         full_name=req.full_name.strip(),
-        designation=req.designation.strip() or "Officer",
-        department=req.department.strip() or "Administration",
+        designation=req.designation.strip() or ("Citizen" if role_enum == UserRole.CITIZEN else "Officer"),
+        department=req.department.strip() or ("Public Portal" if role_enum == UserRole.CITIZEN else "Administration"),
         role=role_enum,
         contact=req.contact.strip(),
         is_active=True,
@@ -79,6 +83,32 @@ async def register(req: RegisterRequest, db: Session = Depends(get_db)):
     db.commit()
     db.refresh(user)
     log_action(db, user.id, "REGISTER", "user", user.id)
+    return UserOut.model_validate(user)
+
+
+@router.post("/citizen/register", response_model=UserOut)
+async def register_citizen(req: CitizenRegisterRequest, db: Session = Depends(get_db)):
+    """Public self-registration strictly locked to the isolated CITIZEN role."""
+    if db.query(User).filter(User.username == req.username.strip()).first():
+        raise HTTPException(status_code=400, detail="Username already taken")
+    if db.query(User).filter(User.email == req.email.strip().lower()).first():
+        raise HTTPException(status_code=400, detail="Email already registered")
+
+    user = User(
+        username=req.username.strip(),
+        email=req.email.strip().lower(),
+        hashed_password=hash_password(req.password),
+        full_name=req.full_name.strip(),
+        designation="Citizen",
+        department=req.ward_or_location.strip() or "Public Portal",
+        role=UserRole.CITIZEN,
+        contact=req.contact.strip(),
+        is_active=True,
+    )
+    db.add(user)
+    db.commit()
+    db.refresh(user)
+    log_action(db, user.id, "REGISTER_CITIZEN", "user", user.id)
     return UserOut.model_validate(user)
 
 

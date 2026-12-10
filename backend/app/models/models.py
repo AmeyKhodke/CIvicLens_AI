@@ -54,6 +54,7 @@ class UserRole(str, enum.Enum):
     SECRETARY = "secretary"
     DEPT_HEAD = "dept_head"
     ADMIN = "admin"
+    CITIZEN = "citizen"
 
 
 class Sentiment(str, enum.Enum):

@@ -9,11 +9,11 @@ from typing import Optional, List
 from app.database import get_db
 from app.models.models import Meeting, MeetingStatus, User
 from app.schemas import MeetingCreate, MeetingUpdate, MeetingOut
-from app.middleware.auth import get_current_user
+from app.middleware.auth import get_current_user, require_government_staff
 from app.middleware.audit import log_action
 from app.config import settings
 
-router = APIRouter(prefix="/meetings", tags=["Meetings"])
+router = APIRouter(prefix="/meetings", tags=["Meetings"], dependencies=[Depends(require_government_staff)])
 
 
 @router.post("/", response_model=MeetingOut)

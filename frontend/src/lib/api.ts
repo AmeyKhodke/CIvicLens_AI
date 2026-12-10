@@ -25,6 +25,20 @@ export function clearAuthToken(): void {
   window.dispatchEvent(new Event('auth-change'));
 }
 
+export function getTokenRole(): string | null {
+  const token = getAuthToken();
+  if (!token) return null;
+  try {
+    const parts = token.split('.');
+    if (parts.length < 2) return null;
+    const base64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+    const payload = JSON.parse(atob(base64));
+    return payload?.role ? String(payload.role).toLowerCase() : null;
+  } catch {
+    return null;
+  }
+}
+
 interface RequestOptions {
   method?: string;
   body?: any;
@@ -125,6 +139,13 @@ class ApiClient {
 
   async register(data: { username: string; email: string; password: string; full_name: string; designation?: string; department?: string; role?: string; contact?: string }) {
     return this.request<any>('/auth/register', {
+      method: 'POST',
+      body: data,
+    });
+  }
+
+  async citizenRegister(data: { username: string; email: string; password: string; full_name: string; contact?: string; ward_or_location?: string }) {
+    return this.request<any>('/auth/citizen/register', {
       method: 'POST',
       body: data,
     });
@@ -498,6 +519,20 @@ class ApiClient {
 
   async updateScheme(id: string, data: any) {
     return this.request<any>(`/api/reports/schemes/${id}`, { method: 'PUT', body: data });
+  }
+
+  // ── Isolated Citizen Grievance Portal ──
+  async listMyComplaints(status?: string) {
+    const query = status && status !== 'all' ? `?status=${encodeURIComponent(status)}` : '';
+    return this.request<any[]>(`/api/citizen/complaints${query}`);
+  }
+
+  async submitCitizenComplaint(data: { title: string; description?: string; ward_or_location?: string; contact?: string; citizen_name?: string }) {
+    return this.request<any>('/api/citizen/complaints', { method: 'POST', body: data });
+  }
+
+  async trackCitizenComplaint(trackingCode: string) {
+    return this.request<any>(`/api/citizen/complaints/track/${encodeURIComponent(trackingCode.trim())}`);
   }
 
   // ── Audit Trails (Admin Only) ──

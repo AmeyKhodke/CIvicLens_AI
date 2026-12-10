@@ -8,7 +8,11 @@ from sqlalchemy.orm import Session
 
 from app.database import get_db
 from app.middleware.audit import get_client_ip, log_action
-from app.middleware.auth import get_allowed_confidentiality_levels, get_current_user
+from app.middleware.auth import (
+    get_allowed_confidentiality_levels,
+    get_current_user,
+    require_government_staff,
+)
 from app.models.models import (
     ActionItem,
     AuditLog,
@@ -20,6 +24,7 @@ from app.models.models import (
     RAGEvaluation,
     SchemeStatus,
     User,
+    UserRole,
 )
 from app.schemas import (
     ComplaintCreate,
@@ -29,6 +34,7 @@ from app.schemas import (
     SchemeOut,
     SchemeUpdate,
 )
+from app.services.complaint_service import auto_categorize_complaint
 from app.services.report_service import (
     stream_excel_workbook,
     stream_structured_docx,
@@ -37,7 +43,12 @@ from app.services.report_service import (
     utc_stamp,
 )
 
-router = APIRouter(prefix="/api/reports", tags=["Governance Reports"])
+router = APIRouter(
+    prefix="/api/reports",
+    tags=["Governance Reports"],
+    dependencies=[Depends(require_government_staff)],
+)
+citizen_router = APIRouter(prefix="/api/citizen", tags=["Citizen Portal"])
 
 
 def _ensure_not_leader(user: User, action_desc: str = "modify records"):
@@ -200,21 +211,25 @@ async def create_complaint(
     db: Session = Depends(get_db),
 ):
     _ensure_not_leader(current_user, "register complaints")
-    priority = (payload.priority or "medium").strip().lower()
-    if priority not in ("low", "medium", "high", "critical"):
-        priority = "medium"
+    cat, dept, prio = await auto_categorize_complaint(
+        title=payload.title,
+        description=payload.description,
+        requested_category=payload.category,
+        requested_department=payload.department,
+        requested_priority=payload.priority,
+    )
 
     code = f"CMP-{datetime.utcnow().strftime('%y%m')}-{uuid.uuid4().hex[:5].upper()}"
     row = CitizenComplaint(
         tracking_code=code,
-        citizen_name=payload.citizen_name.strip(),
+        citizen_name=(payload.citizen_name or current_user.full_name).strip(),
         contact=payload.contact.strip(),
         ward_or_location=payload.ward_or_location.strip(),
-        department=payload.department.strip() or "General Administration",
-        category=payload.category.strip() or "Public Service",
+        department=dept,
+        category=cat,
         title=payload.title.strip(),
         description=payload.description.strip(),
-        priority=priority,
+        priority=prio,
         status=ComplaintStatus.PENDING,
         assigned_to=payload.assigned_to.strip(),
         created_by=current_user.id,
@@ -229,9 +244,99 @@ async def create_complaint(
         "CREATE",
         "complaint",
         row.id,
-        {"tracking_code": code, "department": row.department, "priority": priority},
+        {"tracking_code": code, "category": cat, "department": dept, "priority": prio},
         ip_address=get_client_ip(http_request),
     )
+    return row
+
+
+# ── Isolated Citizen Portal Endpoints (Strictly Row-Scoped to Citizen Owner) ──
+
+@citizen_router.get("/complaints", response_model=List[ComplaintOut])
+async def list_my_citizen_complaints(
+    status: Optional[str] = None,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Return ONLY complaints filed by the currently authenticated citizen user."""
+    rows = (
+        db.query(CitizenComplaint)
+        .filter(CitizenComplaint.created_by == current_user.id)
+        .order_by(CitizenComplaint.created_at.desc())
+        .all()
+    )
+    if status and status != "all":
+        rows = [r for r in rows if _enum_str(r.status, "pending").lower() == status.lower()]
+    return rows
+
+
+@citizen_router.post("/complaints", response_model=ComplaintOut)
+async def submit_citizen_complaint(
+    payload: ComplaintCreate,
+    http_request: Request,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Submit a civic grievance as a Citizen; AI auto-categorizes, prioritizes, and routes to department."""
+    cat, dept, prio = await auto_categorize_complaint(
+        title=payload.title,
+        description=payload.description,
+        requested_category="auto",
+        requested_department="auto",
+        requested_priority="auto",
+    )
+
+    code = f"CMP-{datetime.utcnow().strftime('%y%m')}-{uuid.uuid4().hex[:5].upper()}"
+    row = CitizenComplaint(
+        tracking_code=code,
+        citizen_name=(payload.citizen_name or current_user.full_name or current_user.username).strip(),
+        contact=(payload.contact or current_user.contact or "").strip(),
+        ward_or_location=(payload.ward_or_location or current_user.department or "").strip(),
+        department=dept,
+        category=cat,
+        title=payload.title.strip(),
+        description=payload.description.strip(),
+        priority=prio,
+        status=ComplaintStatus.PENDING,
+        assigned_to="",
+        created_by=current_user.id,
+    )
+    db.add(row)
+    db.commit()
+    db.refresh(row)
+
+    log_action(
+        db,
+        current_user.id,
+        "CITIZEN_COMPLAINT_CREATE",
+        "complaint",
+        row.id,
+        {"tracking_code": code, "category": cat, "department": dept, "priority": prio},
+        ip_address=get_client_ip(http_request),
+    )
+    return row
+
+
+@citizen_router.get("/complaints/track/{tracking_code}", response_model=ComplaintOut)
+async def track_citizen_complaint(
+    tracking_code: str,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Track complaint status by tracking code (strictly enforcing owner access for CITIZEN accounts)."""
+    row = (
+        db.query(CitizenComplaint)
+        .filter(CitizenComplaint.tracking_code == tracking_code.strip().upper())
+        .first()
+    )
+    if not row:
+        raise HTTPException(status_code=404, detail="Complaint tracking code not found")
+
+    if current_user.role == UserRole.CITIZEN and row.created_by != current_user.id:
+        raise HTTPException(
+            status_code=403,
+            detail="Access denied: You can only track complaints submitted by your own citizen account.",
+        )
     return row
 
 

@@ -25,6 +25,15 @@ class RegisterRequest(BaseModel):
     role: str = "secretary"
     contact: str = ""
 
+
+class CitizenRegisterRequest(BaseModel):
+    username: str
+    email: str
+    password: str
+    full_name: str
+    contact: str = ""
+    ward_or_location: str = ""
+
 class ForgotPasswordRequest(BaseModel):
     username_or_email: str
 
@@ -339,14 +348,14 @@ class AuditLogListResponse(BaseModel):
 # ── Governance Complaints & Schemes (for Reporting & Tracking) ──
 
 class ComplaintCreate(BaseModel):
-    citizen_name: str
+    citizen_name: str = ""
     contact: str = ""
     ward_or_location: str = ""
-    department: str = "General Administration"
-    category: str = "Public Service"
+    department: str = "auto"
+    category: str = "auto"
     title: str
     description: str = ""
-    priority: str = "medium"
+    priority: str = "auto"
     assigned_to: str = ""
 
 

@@ -7,7 +7,7 @@ from sqlalchemy.orm import Session
 
 from app.database import get_db
 from app.middleware.audit import log_action
-from app.middleware.auth import get_current_user
+from app.middleware.auth import get_current_user, require_government_staff
 from app.models.models import (
     ActionItem,
     ActionStatus,
@@ -22,7 +22,7 @@ from app.models.models import (
 from app.schemas import SummarizeRequest, SummaryEdit, SummaryOut
 from app.services.summarization_service import generate_summary
 
-router = APIRouter(prefix="/meetings", tags=["Summary"])
+router = APIRouter(prefix="/meetings", tags=["Summary"], dependencies=[Depends(require_government_staff)])
 
 
 def _parse_deadline(raw_deadline: Optional[str]) -> Optional[datetime]:

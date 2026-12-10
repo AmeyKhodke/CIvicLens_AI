@@ -11,7 +11,7 @@ from sqlalchemy.orm import Session
 from app.config import settings
 from app.database import get_db
 from app.middleware.audit import log_action
-from app.middleware.auth import get_current_user
+from app.middleware.auth import get_current_user, require_government_staff
 from app.models.models import Meeting, MeetingStatus, TranscriptSegment, User
 from app.schemas import SpeakerMapping, TranscriptSegmentOut
 from app.services.diarization_service import diarize_and_merge
@@ -19,7 +19,7 @@ from app.services.whisper_service import transcribe_audio
 
 logger = logging.getLogger(__name__)
 
-router = APIRouter(prefix="/meetings", tags=["Transcription"])
+router = APIRouter(prefix="/meetings", tags=["Transcription"], dependencies=[Depends(require_government_staff)])
 
 
 async def _run_transcription(meeting_id: str, db_url: str):

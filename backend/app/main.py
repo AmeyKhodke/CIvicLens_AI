@@ -51,6 +51,7 @@ app.include_router(export.router)
 app.include_router(documents.router)
 app.include_router(audit.router)
 app.include_router(reports.router)
+app.include_router(reports.citizen_router)
 
 
 # ── Startup ──
@@ -108,6 +109,15 @@ def _create_default_user():
                 "designation": "State Representative / Minister",
                 "department": "Executive Council",
                 "role": UserRole.LEADER,
+            },
+            {
+                "username": "citizen",
+                "email": "citizen@public.in",
+                "password": "password123",
+                "full_name": "Aarav Kulkarni",
+                "designation": "Citizen",
+                "department": "Ward 4",
+                "role": UserRole.CITIZEN,
             },
         ]
 

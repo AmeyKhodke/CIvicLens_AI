@@ -4,11 +4,11 @@ from sqlalchemy.orm import Session
 from app.database import get_db
 from app.models.models import Meeting, TranscriptSegment, User
 from app.schemas import ChatRequest, ChatResponse
-from app.middleware.auth import get_current_user
+from app.middleware.auth import get_current_user, require_government_staff
 from app.middleware.audit import log_action
 from app.services.rag_service import ask_question
 
-router = APIRouter(prefix="/meetings", tags=["Chat Q&A"])
+router = APIRouter(prefix="/meetings", tags=["Chat Q&A"], dependencies=[Depends(require_government_staff)])
 
 
 @router.post("/{meeting_id}/chat", response_model=ChatResponse)

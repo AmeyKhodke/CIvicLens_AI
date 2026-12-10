@@ -11,6 +11,7 @@ from app.middleware.auth import (
     ensure_document_clearance,
     get_allowed_confidentiality_levels,
     get_current_user,
+    require_government_staff,
 )
 from app.models.models import Document, DocumentStatus, RAGEvaluation, User
 from app.schemas import (
@@ -45,7 +46,7 @@ from app.services.report_service import (
 
 logger = logging.getLogger(__name__)
 
-router = APIRouter(prefix="/api/documents", tags=["Documents"])
+router = APIRouter(prefix="/api/documents", tags=["Documents"], dependencies=[Depends(require_government_staff)])
 
 
 def _ensure_clearance_audited(
