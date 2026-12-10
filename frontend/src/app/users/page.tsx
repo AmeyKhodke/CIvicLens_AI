@@ -27,6 +27,7 @@ const ROLE_BADGES: Record<string, { label: string; color: string; bg: string; bo
   dept_head: { label: 'Department Head', color: '#818cf8', bg: 'rgba(99,102,241,0.15)', border: 'rgba(99,102,241,0.3)', icon: Building2 },
   secretary: { label: 'Secretary', color: '#38bdf8', bg: 'rgba(14,165,233,0.15)', border: 'rgba(14,165,233,0.3)', icon: FileText },
   leader: { label: 'Public Leader (Read-Only)', color: '#10b981', bg: 'rgba(16,185,129,0.15)', border: 'rgba(16,185,129,0.3)', icon: ShieldCheck },
+  citizen: { label: 'Citizen (Public Portal)', color: '#2dd4bf', bg: 'rgba(20,184,166,0.14)', border: 'rgba(20,184,166,0.32)', icon: UserCheck },
 };
 
 export default function UsersManagementPage() {
@@ -287,12 +288,13 @@ export default function UsersManagementPage() {
       )}
 
       {/* Role Stats Row */}
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 16, marginBottom: 28 }}>
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: 16, marginBottom: 28 }}>
         {[
           { label: 'Total Users', count: users.length, icon: Users, color: '#f0d078', sub: 'Registered accounts' },
-          { label: 'System Admins', count: users.filter(u => u.role === 'admin').length, icon: Crown, color: '#f59e0b', sub: 'Full access' },
-          { label: 'Dept Heads & Staff', count: users.filter(u => ['dept_head', 'secretary'].includes(u.role)).length, icon: Building2, color: '#818cf8', sub: 'Operational' },
-          { label: 'Public Leaders', count: users.filter(u => u.role === 'leader').length, icon: ShieldCheck, color: '#10b981', sub: 'Read-only observer' },
+          { label: 'System Admins', count: users.filter(u => u.role?.toLowerCase() === 'admin').length, icon: Crown, color: '#f59e0b', sub: 'Full access' },
+          { label: 'Dept Heads & Staff', count: users.filter(u => ['dept_head', 'secretary'].includes(u.role?.toLowerCase())).length, icon: Building2, color: '#818cf8', sub: 'Operational' },
+          { label: 'Public Leaders', count: users.filter(u => u.role?.toLowerCase() === 'leader').length, icon: ShieldCheck, color: '#10b981', sub: 'Read-only observer' },
+          { label: 'Public Citizens', count: users.filter(u => u.role?.toLowerCase() === 'citizen').length, icon: UserCheck, color: '#2dd4bf', sub: 'Isolated portal only' },
         ].map((stat, idx) => (
           <div key={idx} className="glass-card" style={{ padding: '18px 20px', borderRadius: 14 }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
@@ -331,6 +333,7 @@ export default function UsersManagementPage() {
           <option value="dept_head">Department Head</option>
           <option value="secretary">Secretary</option>
           <option value="leader">Public Leader (Read-Only)</option>
+          <option value="citizen">Citizen (Public Portal)</option>
         </select>
       </div>
 
@@ -357,7 +360,7 @@ export default function UsersManagementPage() {
             </thead>
             <tbody>
               {users.map((u, idx) => {
-                const badge = ROLE_BADGES[u.role] || ROLE_BADGES['secretary'];
+                const badge = ROLE_BADGES[(u.role || '').toLowerCase()] || ROLE_BADGES['secretary'];
                 const RoleIcon = badge.icon;
                 return (
                   <tr key={u.id} style={{ borderBottom: '1px solid rgba(255,255,255,0.04)', transition: 'background 0.2s' }}
@@ -508,6 +511,7 @@ export default function UsersManagementPage() {
                     <option value="dept_head">Department Head</option>
                     <option value="secretary">Secretary</option>
                     <option value="leader">Public Leader (Read-Only)</option>
+                    <option value="citizen">Citizen (Public Portal)</option>
                   </select>
                 </div>
                 <div>
@@ -575,6 +579,7 @@ export default function UsersManagementPage() {
                     <option value="dept_head">Department Head</option>
                     <option value="secretary">Secretary</option>
                     <option value="leader">Public Leader (Read-Only)</option>
+                    <option value="citizen">Citizen (Public Portal)</option>
                   </select>
                 </div>
               </div>
