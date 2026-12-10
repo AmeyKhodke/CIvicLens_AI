@@ -2,11 +2,11 @@
 import logging
 import os
 from typing import List, Optional
-from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, HTTPException, UploadFile
+from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, HTTPException, Request, UploadFile
 from sqlalchemy.orm import Session
 
 from app.database import get_db
-from app.middleware.audit import log_action
+from app.middleware.audit import get_client_ip, log_action
 from app.middleware.auth import (
     ensure_document_clearance,
     get_allowed_confidentiality_levels,
@@ -39,6 +39,35 @@ from app.services.summarization_service import LANGUAGE_NAMES, _call_llm
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/documents", tags=["Documents"])
+
+
+def _ensure_clearance_audited(
+    db: Session,
+    current_user: User,
+    doc: Document,
+    endpoint: str,
+    ip_address: Optional[str] = None,
+) -> None:
+    """Enforce document confidentiality clearance and log ACCESS_DENIED on violation."""
+    try:
+        ensure_document_clearance(current_user, doc)
+    except HTTPException as exc:
+        conf_val = doc.confidentiality.value if hasattr(doc.confidentiality, "value") else str(doc.confidentiality or "internal")
+        log_action(
+            db,
+            current_user.id,
+            "ACCESS_DENIED",
+            "document",
+            doc.id,
+            {
+                "endpoint": endpoint,
+                "filename": doc.filename,
+                "confidentiality": conf_val,
+                "reason": exc.detail,
+            },
+            ip_address=ip_address,
+        )
+        raise
 
 
 async def process_document_background(
@@ -163,6 +192,7 @@ async def process_document_background(
 @router.post("/upload", response_model=DocumentOut)
 async def upload_document(
     background_tasks: BackgroundTasks,
+    http_request: Request,
     file: UploadFile = File(...),
     title: Optional[str] = Form(None),
     language: str = Form("en"),
@@ -172,8 +202,18 @@ async def upload_document(
     db: Session = Depends(get_db),
 ):
     """Upload a document (PDF, DOCX, TXT) with OCR fallback, AI classification, and confidentiality tier."""
+    client_ip = get_client_ip(http_request)
     role_val = current_user.role.value if hasattr(current_user.role, "value") else str(current_user.role)
     if role_val == "leader":
+        log_action(
+            db,
+            current_user.id,
+            "ACCESS_DENIED",
+            "document",
+            None,
+            {"endpoint": "upload", "filename": file.filename, "reason": "Read-only role attempted upload"},
+            ip_address=client_ip,
+        )
         raise HTTPException(status_code=403, detail="Public Leader role has read-only access and cannot upload documents.")
 
     ext = os.path.splitext(file.filename)[1].lower()
@@ -183,6 +223,20 @@ async def upload_document(
     conf_enum = parse_confidentiality(confidentiality)
     allowed = get_allowed_confidentiality_levels(current_user.role)
     if conf_enum.value not in allowed:
+        log_action(
+            db,
+            current_user.id,
+            "ACCESS_DENIED",
+            "document",
+            None,
+            {
+                "endpoint": "upload",
+                "filename": file.filename,
+                "attempted_confidentiality": conf_enum.value,
+                "reason": f"Role '{role_val}' lacks '{conf_enum.value}' clearance",
+            },
+            ip_address=client_ip,
+        )
         raise HTTPException(
             status_code=403,
             detail=f"Role '{role_val}' is not authorized to upload '{conf_enum.value}' confidentiality documents.",
@@ -204,7 +258,16 @@ async def upload_document(
         "UPLOAD",
         "document",
         db_doc.id,
-        {"filename": file.filename, "confidentiality": conf_enum.value, "ocr_applied": db_doc.ocr_applied},
+        {
+            "filename": file.filename,
+            "title": db_doc.title,
+            "category": category or "auto",
+            "confidentiality": conf_enum.value,
+            "file_size": db_doc.file_size,
+            "language": language,
+            "ocr_applied": db_doc.ocr_applied,
+        },
+        ip_address=client_ip,
     )
 
     if extracted_text and extracted_text.strip():
@@ -219,6 +282,7 @@ async def upload_document(
 
 @router.get("/", response_model=List[DocumentOut])
 async def list_documents(
+    http_request: Request,
     search: Optional[str] = None,
     category: Optional[str] = None,
     confidentiality: Optional[str] = None,
@@ -266,12 +330,30 @@ async def list_documents(
 
         filtered.append(doc)
 
+    if search_q:
+        log_action(
+            db,
+            current_user.id,
+            "SEARCH",
+            "document",
+            None,
+            {
+                "search": search_q[:120],
+                "category": cat_q or "all",
+                "confidentiality": conf_q or "all",
+                "results_count": len(filtered),
+            },
+            ip_address=get_client_ip(http_request),
+            dedup_seconds=3,
+        )
+
     return filtered
 
 
 @router.post("/assistant/chat", response_model=DocumentChatResponse)
 async def global_assistant_chat(
     request: DocumentChatRequest,
+    http_request: Request,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
@@ -283,7 +365,20 @@ async def global_assistant_chat(
             language=request.language,
             allowed_confidentiality=allowed_tiers,
         )
-        log_action(db, current_user.id, "GLOBAL_CHAT", "document", None, {"question": request.question[:120]})
+        log_action(
+            db,
+            current_user.id,
+            "GLOBAL_CHAT",
+            "document",
+            None,
+            {
+                "question": request.question[:120],
+                "language": request.language,
+                "sources_count": len(answer_data.get("sources", [])),
+                "allowed_tiers": allowed_tiers,
+            },
+            ip_address=get_client_ip(http_request),
+        )
         return answer_data
     except Exception as e:
         logger.exception(f"Global assistant chat failed: {e}")
@@ -295,14 +390,33 @@ async def global_assistant_chat(
 @router.get("/{document_id}", response_model=DocumentOut)
 async def get_document(
     document_id: str,
+    http_request: Request,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
     """Get metadata and summary of an authorized document."""
+    client_ip = get_client_ip(http_request)
     doc = db.query(Document).filter(Document.id == document_id).first()
     if not doc:
         raise HTTPException(status_code=404, detail="Document not found")
-    ensure_document_clearance(current_user, doc)
+    _ensure_clearance_audited(db, current_user, doc, "get_document", client_ip)
+    conf_val = doc.confidentiality.value if hasattr(doc.confidentiality, "value") else str(doc.confidentiality or "internal")
+    status_val = doc.status.value if hasattr(doc.status, "value") else str(doc.status or "")
+    log_action(
+        db,
+        current_user.id,
+        "READ",
+        "document",
+        document_id,
+        {
+            "filename": doc.filename,
+            "title": doc.title,
+            "confidentiality": conf_val,
+            "status": status_val,
+        },
+        ip_address=client_ip,
+        dedup_seconds=15,
+    )
     return doc
 
 
@@ -310,18 +424,29 @@ async def get_document(
 async def update_document_metadata(
     document_id: str,
     update: DocumentUpdate,
+    http_request: Request,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
     """Update document title, category, confidentiality tier, or keywords."""
+    client_ip = get_client_ip(http_request)
     role_val = current_user.role.value if hasattr(current_user.role, "value") else str(current_user.role)
     if role_val == "leader":
+        log_action(
+            db,
+            current_user.id,
+            "ACCESS_DENIED",
+            "document",
+            document_id,
+            {"endpoint": "update_document", "reason": "Read-only role attempted update"},
+            ip_address=client_ip,
+        )
         raise HTTPException(status_code=403, detail="Public Leader role has read-only access.")
 
     doc = db.query(Document).filter(Document.id == document_id).first()
     if not doc:
         raise HTTPException(status_code=404, detail="Document not found")
-    ensure_document_clearance(current_user, doc)
+    _ensure_clearance_audited(db, current_user, doc, "update_document", client_ip)
 
     if update.title is not None and update.title.strip():
         doc.title = update.title.strip()
@@ -332,6 +457,15 @@ async def update_document_metadata(
     if update.confidentiality is not None:
         new_conf = parse_confidentiality(update.confidentiality)
         if new_conf.value not in get_allowed_confidentiality_levels(current_user.role):
+            log_action(
+                db,
+                current_user.id,
+                "ACCESS_DENIED",
+                "document",
+                document_id,
+                {"endpoint": "update_document", "attempted_confidentiality": new_conf.value},
+                ip_address=client_ip,
+            )
             raise HTTPException(
                 status_code=403,
                 detail=f"Role '{role_val}' cannot assign '{new_conf.value}' confidentiality.",
@@ -342,25 +476,45 @@ async def update_document_metadata(
 
     db.commit()
     db.refresh(doc)
-    log_action(db, current_user.id, "UPDATE", "document", document_id, {"category": doc.category})
+    conf_val = doc.confidentiality.value if hasattr(doc.confidentiality, "value") else str(doc.confidentiality or "internal")
+    log_action(
+        db,
+        current_user.id,
+        "UPDATE",
+        "document",
+        document_id,
+        {"filename": doc.filename, "title": doc.title, "category": doc.category, "confidentiality": conf_val},
+        ip_address=client_ip,
+    )
     return doc
 
 
 @router.post("/{document_id}/reclassify", response_model=DocumentOut)
 async def reclassify_document(
     document_id: str,
+    http_request: Request,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
     """Auto-classify category and extract keywords for an existing document."""
+    client_ip = get_client_ip(http_request)
     role_val = current_user.role.value if hasattr(current_user.role, "value") else str(current_user.role)
     if role_val == "leader":
+        log_action(
+            db,
+            current_user.id,
+            "ACCESS_DENIED",
+            "document",
+            document_id,
+            {"endpoint": "reclassify_document", "reason": "Read-only role attempted reclassify"},
+            ip_address=client_ip,
+        )
         raise HTTPException(status_code=403, detail="Public Leader role has read-only access.")
 
     doc = db.query(Document).filter(Document.id == document_id).first()
     if not doc:
         raise HTTPException(status_code=404, detail="Document not found")
-    ensure_document_clearance(current_user, doc)
+    _ensure_clearance_audited(db, current_user, doc, "reclassify_document", client_ip)
 
     sample_text = (doc.summary or "") + "\n"
     try:
@@ -381,7 +535,15 @@ async def reclassify_document(
     doc.keywords = keywords
     db.commit()
     db.refresh(doc)
-    log_action(db, current_user.id, "RECLASSIFY", "document", document_id, {"category": category})
+    log_action(
+        db,
+        current_user.id,
+        "RECLASSIFY",
+        "document",
+        document_id,
+        {"filename": doc.filename, "category": category, "keywords_count": len(keywords or [])},
+        ip_address=client_ip,
+    )
     return doc
 
 
@@ -389,14 +551,16 @@ async def reclassify_document(
 async def chat_with_document(
     document_id: str,
     request: DocumentChatRequest,
+    http_request: Request,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
     """Ask questions about a specific authorized document using RAG."""
+    client_ip = get_client_ip(http_request)
     doc = db.query(Document).filter(Document.id == document_id).first()
     if not doc:
         raise HTTPException(status_code=404, detail="Document not found")
-    ensure_document_clearance(current_user, doc)
+    _ensure_clearance_audited(db, current_user, doc, "chat_with_document", client_ip)
 
     if doc.status.value != "ready":
         raise HTTPException(
@@ -411,7 +575,21 @@ async def chat_with_document(
             language=request.language,
             doc_obj=doc,
         )
-        log_action(db, current_user.id, "CHAT", "document", document_id, {"question": request.question[:120]})
+        log_action(
+            db,
+            current_user.id,
+            "CHAT",
+            "document",
+            document_id,
+            {
+                "filename": doc.filename,
+                "title": doc.title,
+                "question": request.question[:120],
+                "language": request.language,
+                "sources_count": len(answer_data.get("sources", [])),
+            },
+            ip_address=client_ip,
+        )
         return answer_data
     except Exception as e:
         logger.exception(f"Document chat failed for {document_id}: {e}")
@@ -421,18 +599,29 @@ async def chat_with_document(
 @router.delete("/{document_id}")
 async def delete_document(
     document_id: str,
+    http_request: Request,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
     """Delete a document, its physical file, and its ChromaDB vector embeddings."""
+    client_ip = get_client_ip(http_request)
     role_val = current_user.role.value if hasattr(current_user.role, "value") else str(current_user.role)
     if role_val == "leader":
+        log_action(
+            db,
+            current_user.id,
+            "ACCESS_DENIED",
+            "document",
+            document_id,
+            {"endpoint": "delete_document", "reason": "Read-only role attempted delete"},
+            ip_address=client_ip,
+        )
         raise HTTPException(status_code=403, detail="Public Leader role has read-only access.")
 
     doc = db.query(Document).filter(Document.id == document_id).first()
     if not doc:
         raise HTTPException(status_code=404, detail="Document not found")
-    ensure_document_clearance(current_user, doc)
+    _ensure_clearance_audited(db, current_user, doc, "delete_document", client_ip)
 
     # 1. Delete physical file from disk if present
     if doc.file_path and os.path.exists(doc.file_path):
@@ -450,9 +639,19 @@ async def delete_document(
 
     # 4. Delete document from DB
     filename = doc.filename
+    title = doc.title
+    conf_val = doc.confidentiality.value if hasattr(doc.confidentiality, "value") else str(doc.confidentiality or "internal")
     db.delete(doc)
     db.commit()
-    log_action(db, current_user.id, "DELETE", "document", document_id, {"filename": filename})
+    log_action(
+        db,
+        current_user.id,
+        "DELETE",
+        "document",
+        document_id,
+        {"filename": filename, "title": title, "confidentiality": conf_val},
+        ip_address=client_ip,
+    )
     logger.info(f"Deleted document record {document_id} ({filename})")
 
     return {"message": "Document deleted successfully", "id": document_id}
@@ -463,6 +662,7 @@ async def delete_document(
 @router.post("/{document_id}/evaluate", response_model=RAGEvaluationResponse)
 async def evaluate_document_rag(
     document_id: str,
+    http_request: Request,
     request: Optional[RAGEvaluationRequest] = None,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
@@ -470,7 +670,17 @@ async def evaluate_document_rag(
     """Run RAGAS evaluation on an authorized document's retrieval & generation pipeline."""
     from app.services.evaluation_service import run_ragas_evaluation
 
+    client_ip = get_client_ip(http_request)
     if current_user.role and current_user.role.value == "leader":
+        log_action(
+            db,
+            current_user.id,
+            "ACCESS_DENIED",
+            "document",
+            document_id,
+            {"endpoint": "evaluate_document", "reason": "Read-only role attempted RAGAS evaluation"},
+            ip_address=client_ip,
+        )
         raise HTTPException(
             status_code=403,
             detail="Public Leader role has read-only access. Only officers or administrators can trigger evaluations.",
@@ -479,7 +689,7 @@ async def evaluate_document_rag(
     doc = db.query(Document).filter(Document.id == document_id).first()
     if not doc:
         raise HTTPException(status_code=404, detail="Document not found")
-    ensure_document_clearance(current_user, doc)
+    _ensure_clearance_audited(db, current_user, doc, "evaluate_document", client_ip)
 
     if doc.status.value != "ready":
         raise HTTPException(
@@ -498,7 +708,20 @@ async def evaluate_document_rag(
             custom_questions=custom_q,
             top_k=top_k,
         )
-        log_action(db, current_user.id, "EVALUATE", "document", document_id)
+        log_action(
+            db,
+            current_user.id,
+            "EVALUATE",
+            "document",
+            document_id,
+            {
+                "filename": doc.filename,
+                "overall_score": eval_result.get("overall_score") if isinstance(eval_result, dict) else getattr(eval_result, "overall_score", None),
+                "total_questions": eval_result.get("total_questions") if isinstance(eval_result, dict) else getattr(eval_result, "total_questions", None),
+                "top_k": top_k,
+            },
+            ip_address=client_ip,
+        )
         return eval_result
     except Exception as e:
         logger.exception(f"RAGAS evaluation failed for {document_id}: {e}")
@@ -508,15 +731,17 @@ async def evaluate_document_rag(
 @router.get("/{document_id}/evaluation", response_model=Optional[RAGEvaluationResponse])
 async def get_document_rag_evaluation(
     document_id: str,
+    http_request: Request,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
     """Fetch the latest cached RAGAS evaluation results for an authorized document."""
     from app.services.evaluation_service import get_latest_evaluation
 
+    client_ip = get_client_ip(http_request)
     doc = db.query(Document).filter(Document.id == document_id).first()
     if not doc:
         raise HTTPException(status_code=404, detail="Document not found")
-    ensure_document_clearance(current_user, doc)
+    _ensure_clearance_audited(db, current_user, doc, "get_document_evaluation", client_ip)
 
     return get_latest_evaluation(document_id, db)

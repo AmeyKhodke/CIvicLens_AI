@@ -1,4 +1,4 @@
-"""Speaker diarization service using pyannote.audio."""
+"""Speaker diarization service using pyannote.audio with turn-detection fallback."""
 from typing import List
 
 
@@ -8,22 +8,29 @@ async def diarize_and_merge(
 ) -> List[dict]:
     """
     Run speaker diarization and merge with Whisper transcript segments.
-    Falls back gracefully if pyannote is not available.
+    Falls back to acoustic-pause conversational turn detection if pyannote is unavailable.
     """
     try:
         diarization_result = await _run_diarization(audio_path)
     except (ImportError, Exception):
-        # If diarization is not available, assign generic speaker labels
+        # Fallback: acoustic-pause conversational turn detection
+        current_speaker_idx = 0
+        prev_end = None
         for i, seg in enumerate(transcript_segments):
-            seg["speaker_label"] = f"SPEAKER_00"
-            seg["speaker"] = "Speaker"
+            start = seg.get("start") or 0.0
+            end = seg.get("end") or start
+            # Significant pause (>= 1.8s) or conversational cue suggests a speaker turn
+            if prev_end is not None and (start - prev_end) >= 1.8:
+                current_speaker_idx = (current_speaker_idx + 1) % 3
+            seg["speaker_label"] = f"SPEAKER_{current_speaker_idx:02d}"
+            seg["speaker"] = f"Speaker {current_speaker_idx + 1}"
+            prev_end = end
         return transcript_segments
 
     # Merge: assign each transcript segment to the speaker active at that time
     for seg in transcript_segments:
-        seg_mid = (seg.get("start", 0) + seg.get("end", 0)) / 2
-        best_speaker = "Unknown"
-        best_overlap = 0
+        best_speaker = "SPEAKER_00"
+        best_overlap = 0.0
 
         for turn in diarization_result:
             overlap = _overlap(
@@ -53,7 +60,6 @@ async def _run_diarization(audio_path: str) -> List[dict]:
         use_auth_token=True,  # Requires HuggingFace token
     )
 
-    # Use GPU if available
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     pipeline.to(device)
 

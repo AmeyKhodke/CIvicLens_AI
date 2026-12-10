@@ -3,6 +3,7 @@ import os
 import shutil
 from datetime import datetime
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form
+from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
 from typing import Optional, List
 from app.database import get_db
@@ -167,6 +168,35 @@ async def upload_agenda(
 
     log_action(db, current_user.id, "UPLOAD_AGENDA", "meeting", meeting_id)
     return {"detail": "Agenda uploaded", "path": file_path}
+
+
+@router.get("/{meeting_id}/audio")
+async def get_meeting_audio(
+    meeting_id: str,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Stream or download the meeting's uploaded or auto-generated live recording."""
+    meeting = db.query(Meeting).filter(Meeting.id == meeting_id).first()
+    if not meeting:
+        raise HTTPException(status_code=404, detail="Meeting not found")
+    if not meeting.audio_file_path or not os.path.exists(meeting.audio_file_path):
+        raise HTTPException(status_code=404, detail="No audio recording available for this meeting")
+
+    ext = os.path.splitext(meeting.audio_file_path)[1].lower()
+    mime_map = {
+        ".webm": "audio/webm",
+        ".mp3": "audio/mpeg",
+        ".wav": "audio/wav",
+        ".m4a": "audio/mp4",
+        ".mp4": "audio/mp4",
+        ".ogg": "audio/ogg",
+        ".flac": "audio/flac",
+        ".mkv": "video/x-matroska",
+    }
+    media_type = mime_map.get(ext, "application/octet-stream")
+    filename = meeting.original_filename or f"meeting_{meeting_id[:8]}{ext}"
+    return FileResponse(meeting.audio_file_path, media_type=media_type, filename=filename)
 
 
 def _enrich_meeting(meeting: Meeting) -> dict:

@@ -11,6 +11,7 @@ import shutil
 from typing import List
 
 logger = logging.getLogger(__name__)
+_local_whisper_unavailable = False
 
 
 def _check_ffmpeg() -> bool:
@@ -25,27 +26,29 @@ async def transcribe_audio(
     """
     Transcribe audio file using OpenAI Whisper.
     Returns list of segments: [{"text": ..., "start": ..., "end": ..., "language": ...}]
-    Falls back from local Whisper → Groq API → OpenAI API automatically.
+    Prioritizes fast Groq Whisper API when configured, with local Whisper and OpenAI fallbacks.
     """
+    global _local_whisper_unavailable
     from app.config import settings
 
-    # --- 1. Try local Whisper (only if ffmpeg is available) ---
-    if _check_ffmpeg():
-        try:
-            logger.info("Attempting local Whisper transcription...")
-            return await _whisper_local(audio_path, language, settings.whisper_model, settings.whisper_device)
-        except Exception as e:
-            logger.warning(f"Local Whisper failed: {e}. Falling back to API...")
-    else:
-        logger.info("ffmpeg not found in PATH — skipping local Whisper, using API fallback.")
-
-    # --- 2. Fallback: Groq Whisper API ---
+    # --- 1. Fast Path: Groq Whisper API (ideal for live chunks & zero RAM overhead) ---
     if settings.groq_api_key:
         try:
             logger.info("Using Groq Whisper API for transcription...")
             return await _whisper_groq(audio_path, language, settings.groq_api_key)
         except Exception as e:
-            logger.warning(f"Groq Whisper failed: {e}. Trying OpenAI...")
+            logger.warning(f"Groq Whisper failed: {e}. Trying local/OpenAI fallback...")
+
+    # --- 2. Local OpenAI Whisper (only if ffmpeg is available and not previously out-of-memory) ---
+    if _check_ffmpeg() and not _local_whisper_unavailable:
+        try:
+            logger.info("Attempting local Whisper transcription...")
+            return await _whisper_local(audio_path, language, settings.whisper_model, settings.whisper_device)
+        except MemoryError as me:
+            _local_whisper_unavailable = True
+            logger.warning(f"Local Whisper out of memory ({me}); disabling local Whisper for this session.")
+        except Exception as e:
+            logger.warning(f"Local Whisper failed: {e}. Trying OpenAI fallback...")
 
     # --- 3. Fallback: OpenAI Whisper API ---
     if settings.openai_api_key:
@@ -57,7 +60,7 @@ async def transcribe_audio(
 
     raise RuntimeError(
         "No transcription engine available. "
-        "Either install ffmpeg (for local Whisper) or provide GROQ_API_KEY / OPENAI_API_KEY in .env"
+        "Provide GROQ_API_KEY / OPENAI_API_KEY in .env or ensure sufficient RAM for local Whisper."
     )
 
 

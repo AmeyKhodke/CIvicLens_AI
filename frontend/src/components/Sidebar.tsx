@@ -3,8 +3,8 @@
 import { useState, useEffect } from 'react';
 import Link from 'next/link';
 import { usePathname, useRouter } from 'next/navigation';
-import { LayoutDashboard, FileText, Video, Bot, Users, LogOut, ShieldCheck, Crown, Building2 } from 'lucide-react';
-import api from '@/lib/api';
+import { LayoutDashboard, FileText, Video, Bot, Users, LogOut, ShieldCheck, Crown, Building2, ScrollText } from 'lucide-react';
+import api, { getAuthToken } from '@/lib/api';
 
 const ROLE_INFO: Record<string, { label: string; color: string; bg: string; icon: any }> = {
   admin: { label: 'Admin', color: '#f59e0b', bg: 'rgba(245,158,11,0.15)', icon: Crown },
@@ -26,6 +26,10 @@ export default function Sidebar() {
   }, []);
 
   const loadUserProfile = async () => {
+    if (!getAuthToken()) {
+      setUser(null);
+      return;
+    }
     try {
       const profile = await api.getProfile();
       setUser(profile);
@@ -36,7 +40,8 @@ export default function Sidebar() {
 
   const handleLogout = async () => {
     await api.logout();
-    router.push('/');
+    setUser(null);
+    router.replace('/login');
   };
 
   const isAdmin = user?.role?.toLowerCase() === 'admin';
@@ -46,7 +51,10 @@ export default function Sidebar() {
     { name: 'Documents', href: '/documents', icon: FileText },
     { name: 'Meetings', href: '/meetings', icon: Video },
     { name: 'AI Assistant', href: '/assistant', icon: Bot },
-    ...(isAdmin ? [{ name: 'Users & RBAC', href: '/users', icon: Users }] : []),
+    ...(isAdmin ? [
+      { name: 'Users & RBAC', href: '/users', icon: Users },
+      { name: 'Audit Trails', href: '/audit-logs', icon: ScrollText },
+    ] : []),
   ];
 
   const roleMeta = ROLE_INFO[user?.role?.toLowerCase()] || ROLE_INFO['secretary'];

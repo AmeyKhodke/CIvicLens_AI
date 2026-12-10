@@ -1,7 +1,7 @@
 'use client';
 import { useState, useEffect, useRef } from 'react';
 import { useRouter } from 'next/navigation';
-import api from '@/lib/api';
+import api, { getAuthToken } from '@/lib/api';
 import { 
   FileText, FileUp, BrainCircuit, Loader2, CheckCircle2, 
   AlertCircle, RefreshCw, MessageSquare, Send, X, Trash2,
@@ -104,13 +104,13 @@ export default function DocumentsPage() {
   const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
   useEffect(() => {
-    const token = typeof window !== 'undefined' ? localStorage.getItem('token') : null;
+    const token = getAuthToken();
     if (!token) {
-      router.push('/');
+      router.replace('/login');
       return;
     }
     api.getProfile().then(setCurrentUser).catch(() => {});
-  }, []);
+  }, [router]);
 
   useEffect(() => {
     const timer = setTimeout(() => {
@@ -140,7 +140,7 @@ export default function DocumentsPage() {
           }
         } catch (e: any) {
           if (e?.status === 401) {
-            router.push('/');
+            router.replace('/login');
           }
         }
       }, 2500);
@@ -151,9 +151,9 @@ export default function DocumentsPage() {
   }, [selectedDoc?.id, selectedDoc?.status]);
 
   const loadDocs = async () => {
-    const token = typeof window !== 'undefined' ? localStorage.getItem('token') : null;
+    const token = getAuthToken();
     if (!token) {
-      router.push('/');
+      router.replace('/login');
       return;
     }
     try {
@@ -174,7 +174,7 @@ export default function DocumentsPage() {
       }
     } catch (e: any) {
       if (e?.status === 401) {
-        router.push('/');
+        router.replace('/login');
         return;
       }
       console.error('Failed to load documents:', e);

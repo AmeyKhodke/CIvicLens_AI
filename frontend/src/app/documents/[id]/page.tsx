@@ -1,7 +1,7 @@
 'use client';
 import { useState, useEffect, useRef, useCallback } from 'react';
 import { useParams, useRouter } from 'next/navigation';
-import api from '@/lib/api';
+import api, { getAuthToken } from '@/lib/api';
 import { 
   ChevronLeft, 
   Clock, 
@@ -75,9 +75,9 @@ export default function DocumentDetail() {
   };
 
   const loadDoc = useCallback(async () => {
-    const token = typeof window !== 'undefined' ? localStorage.getItem('token') : null;
+    const token = getAuthToken();
     if (!token) {
-      router.push('/');
+      router.replace('/login');
       return;
     }
     try {
@@ -87,7 +87,7 @@ export default function DocumentDetail() {
       return data;
     } catch (e: any) {
       if (e?.status === 401) {
-        router.push('/');
+        router.replace('/login');
         return;
       }
       if (e?.status === 403) {
@@ -110,7 +110,7 @@ export default function DocumentDetail() {
         }
       } catch (e: any) {
         if (e?.status === 401) {
-          router.push('/');
+          router.replace('/login');
         }
       }
     }, 2500);

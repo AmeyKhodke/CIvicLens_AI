@@ -302,5 +302,38 @@ class RAGEvaluationResponse(BaseModel):
     results: List[RAGEvaluationSample] = Field(default_factory=list)
 
 
+# ── Audit Logs ──
+
+class AuditLogOut(BaseModel):
+    id: str
+    user_id: Optional[str] = None
+    username: Optional[str] = None
+    user_full_name: Optional[str] = None
+    user_role: Optional[str] = None
+    action: str
+    resource_type: str
+    resource_id: Optional[str] = None
+    details: dict = Field(default_factory=dict)
+    ip_address: Optional[str] = None
+    timestamp: datetime
+
+
+class AuditLogSummary(BaseModel):
+    total_events: int = 0
+    access_denied_count: int = 0
+    rag_query_count: int = 0
+    unique_users_count: int = 0
+
+
+class AuditLogListResponse(BaseModel):
+    total: int
+    limit: int
+    offset: int
+    logs: List[AuditLogOut] = Field(default_factory=list)
+    summary: AuditLogSummary
+    available_actions: List[str] = Field(default_factory=list)
+    available_resource_types: List[str] = Field(default_factory=list)
+
+
 # Fix forward references
 TokenResponse.model_rebuild()

@@ -1,7 +1,8 @@
 'use client';
 import { useState, useEffect, useRef } from 'react';
+import { useRouter } from 'next/navigation';
 import { Bot, Send, Sparkles, User, Loader2, BrainCircuit, FileSearch, MessageCircle, Trash2 } from 'lucide-react';
-import api from '@/lib/api';
+import api, { getAuthToken } from '@/lib/api';
 import FormattedMessage from '@/components/FormattedMessage';
 
 interface Message {
@@ -45,13 +46,18 @@ const generalAnswer = (question: string): string | null => {
 };
 
 export default function AssistantPage() {
+  const router = useRouter();
   const [input, setInput] = useState('');
   const [messages, setMessages] = useState<Message[]>([]);
   const [loading, setLoading] = useState(false);
   const scrollRef = useRef<HTMLDivElement>(null);
 
-  // Load chat history from localStorage on initial mount
+  // Enforce login and load chat history on initial mount
   useEffect(() => {
+    if (!getAuthToken()) {
+      router.replace('/login');
+      return;
+    }
     try {
       const saved = localStorage.getItem('civiclens_orchestrator_chat');
       if (saved) {
@@ -60,7 +66,7 @@ export default function AssistantPage() {
     } catch (e) {
       console.error('Failed to load orchestrator chat history:', e);
     }
-  }, []);
+  }, [router]);
 
   useEffect(() => {
     scrollRef.current?.scrollIntoView({ behavior: 'smooth' });

@@ -35,10 +35,11 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=["Content-Disposition"],
 )
 
 # ── Register routers ──
-from app.routers import auth, meetings, transcription, summary, actions, chat, export, documents
+from app.routers import auth, meetings, transcription, summary, actions, chat, export, documents, audit
 
 app.include_router(auth.router)
 app.include_router(meetings.router)
@@ -48,6 +49,7 @@ app.include_router(actions.router)
 app.include_router(chat.router)
 app.include_router(export.router)
 app.include_router(documents.router)
+app.include_router(audit.router)
 
 
 # ── Startup ──

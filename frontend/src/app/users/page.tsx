@@ -1,12 +1,12 @@
 'use client';
 import { useState, useEffect } from 'react';
 import { useRouter } from 'next/navigation';
-import api from '@/lib/api';
+import api, { getAuthToken } from '@/lib/api';
 import { 
   Users, UserPlus, Shield, ShieldCheck, ShieldAlert, 
   Search, Filter, KeyRound, Check, X, Edit3, Trash2, 
   Lock, RefreshCw, AlertCircle, CheckCircle2, UserCheck, 
-  UserX, Crown, Briefcase, FileText, Building2
+  UserX, Crown, Briefcase, FileText, Building2, ScrollText
 } from 'lucide-react';
 
 interface UserItem {
@@ -75,9 +75,9 @@ export default function UsersManagementPage() {
   }, [roleFilter, searchQuery]);
 
   const checkAuthAndLoad = async () => {
-    const token = typeof window !== 'undefined' ? localStorage.getItem('token') : null;
+    const token = getAuthToken();
     if (!token) {
-      router.push('/');
+      router.replace('/login');
       return;
     }
     setLoading(true);
@@ -100,7 +100,7 @@ export default function UsersManagementPage() {
       setUsers(usersList);
     } catch (e: any) {
       if (e?.status === 401) {
-        router.push('/');
+        router.replace('/login');
         return;
       }
       console.error('Users load failed:', e);
@@ -250,13 +250,22 @@ export default function UsersManagementPage() {
           </p>
         </div>
 
-        <button 
-          className="btn-primary" 
-          onClick={() => setShowCreateModal(true)}
-          style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '10px 18px', fontSize: 13.5 }}
-        >
-          <UserPlus size={17} /> Add New User
-        </button>
+        <div style={{ display: 'flex', gap: 10 }}>
+          <button
+            className="btn-secondary"
+            onClick={() => router.push('/audit-logs')}
+            style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '10px 16px', fontSize: 13.5 }}
+          >
+            <ScrollText size={16} /> Audit Trails
+          </button>
+          <button 
+            className="btn-primary" 
+            onClick={() => setShowCreateModal(true)}
+            style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '10px 18px', fontSize: 13.5 }}
+          >
+            <UserPlus size={17} /> Add New User
+          </button>
+        </div>
       </div>
 
       {/* Status / Alert Banner */}

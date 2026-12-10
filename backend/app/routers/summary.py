@@ -1,20 +1,95 @@
-"""Summary router: generate, get, and edit meeting summaries."""
-from fastapi import APIRouter, Depends, HTTPException, BackgroundTasks
+"""Summary router: generate, get, edit meeting summaries, and persist extracted action items."""
+import re
+from datetime import datetime
+from typing import List, Optional
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
 from sqlalchemy.orm import Session
-from typing import List
+
 from app.database import get_db
-from app.models.models import Meeting, MeetingStatus, Summary, TranscriptSegment, User, SummaryType
-from app.schemas import SummaryOut, SummaryEdit, SummarizeRequest
-from app.middleware.auth import get_current_user
 from app.middleware.audit import log_action
+from app.middleware.auth import get_current_user
+from app.models.models import (
+    ActionItem,
+    ActionStatus,
+    Meeting,
+    MeetingStatus,
+    Sentiment,
+    Summary,
+    SummaryType,
+    TranscriptSegment,
+    User,
+)
+from app.schemas import SummarizeRequest, SummaryEdit, SummaryOut
 from app.services.summarization_service import generate_summary
 
 router = APIRouter(prefix="/meetings", tags=["Summary"])
 
 
+def _parse_deadline(raw_deadline: Optional[str]) -> Optional[datetime]:
+    """Best-effort parse of ISO or common date strings extracted by LLM."""
+    if not raw_deadline:
+        return None
+    s = str(raw_deadline).strip()
+    if not s or s.upper() in ("TBD", "N/A", "NONE", "PENDING"):
+        return None
+    for fmt in ("%Y-%m-%d", "%d-%m-%Y", "%d/%m/%Y", "%Y/%m/%d", "%b %d, %Y", "%d %b %Y"):
+        try:
+            return datetime.strptime(s[:16], fmt)
+        except ValueError:
+            continue
+    match = re.search(r"(\d{4}-\d{2}-\d{2})", s)
+    if match:
+        try:
+            return datetime.strptime(match.group(1), "%Y-%m-%d")
+        except ValueError:
+            return None
+    return None
+
+
+def _sync_action_items(db: Session, meeting_id: str, extracted_items: list):
+    """Persist LLM-extracted action items into ActionItem table without duplicating existing ones."""
+    if not isinstance(extracted_items, list):
+        return
+
+    existing_descriptions = {
+        a.description.strip().lower()
+        for a in db.query(ActionItem).filter(ActionItem.meeting_id == meeting_id).all()
+    }
+
+    for item in extracted_items:
+        if not isinstance(item, dict):
+            desc = str(item).strip()
+            assigned_to = "TBD"
+            deadline_str = None
+            priority = "medium"
+        else:
+            desc = (item.get("action") or item.get("description") or "").strip()
+            assigned_to = (item.get("assigned_to") or "TBD").strip()
+            deadline_str = item.get("deadline")
+            priority = (item.get("priority") or "medium").lower()
+            if priority not in ("low", "medium", "high", "critical"):
+                priority = "medium"
+
+        if not desc or desc.lower() in existing_descriptions:
+            continue
+
+        existing_descriptions.add(desc.lower())
+        action_row = ActionItem(
+            meeting_id=meeting_id,
+            description=desc,
+            assigned_to=assigned_to,
+            deadline=_parse_deadline(deadline_str),
+            status=ActionStatus.PENDING,
+            priority=priority,
+            notes="" if not deadline_str else f"Extracted deadline: {deadline_str}",
+        )
+        db.add(action_row)
+
+
 async def _run_summarization(meeting_id: str, summary_type: str, language: str):
-    """Background task: generate meeting summary using LLM."""
+    """Background task: generate meeting summary using LLM and persist action items."""
     from app.database import SessionLocal
+
     db = SessionLocal()
     try:
         meeting = db.query(Meeting).filter(Meeting.id == meeting_id).first()
@@ -24,7 +99,6 @@ async def _run_summarization(meeting_id: str, summary_type: str, language: str):
         meeting.status = MeetingStatus.SUMMARIZING
         db.commit()
 
-        # Fetch transcript
         segments = (
             db.query(TranscriptSegment)
             .filter(TranscriptSegment.meeting_id == meeting_id)
@@ -34,11 +108,11 @@ async def _run_summarization(meeting_id: str, summary_type: str, language: str):
 
         transcript_text = "\n".join(
             f"[{s.speaker}] ({s.timestamp_start:.1f}s - {s.timestamp_end:.1f}s): {s.text}"
-            if s.timestamp_start else f"[{s.speaker}]: {s.text}"
+            if s.timestamp_start is not None
+            else f"[{s.speaker}]: {s.text}"
             for s in segments
         )
 
-        # Generate summary
         result = await generate_summary(
             transcript=transcript_text,
             meeting_title=meeting.title,
@@ -49,20 +123,23 @@ async def _run_summarization(meeting_id: str, summary_type: str, language: str):
             language=language,
         )
 
-        # Store summary
+        structured = result.get("structured", {})
+
         summary = Summary(
             meeting_id=meeting_id,
             summary_type=SummaryType(summary_type),
             language=language,
-            content=result.get("structured", {}),
+            content=structured,
             raw_text=result.get("raw_text", ""),
         )
         db.add(summary)
 
+        # Persist extracted action items to action_items table
+        _sync_action_items(db, meeting_id, structured.get("action_items", []))
+
         # Update meeting sentiment
-        sentiment_val = result.get("structured", {}).get("sentiment")
+        sentiment_val = structured.get("sentiment")
         if sentiment_val:
-            from app.models.models import Sentiment
             try:
                 meeting.sentiment = Sentiment(sentiment_val.lower())
             except ValueError:
@@ -73,7 +150,7 @@ async def _run_summarization(meeting_id: str, summary_type: str, language: str):
     except Exception as e:
         meeting = db.query(Meeting).filter(Meeting.id == meeting_id).first()
         if meeting:
-            meeting.status = MeetingStatus.TRANSCRIBED  # Revert
+            meeting.status = MeetingStatus.TRANSCRIBED
             db.commit()
         raise e
     finally:
@@ -86,21 +163,25 @@ async def trigger_summarization(
     req: SummarizeRequest,
     background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    current_user: User = Depends(get_current_user),
 ):
+    role_val = current_user.role.value if hasattr(current_user.role, "value") else str(current_user.role)
+    if role_val == "leader":
+        raise HTTPException(status_code=403, detail="Public Leader role has read-only access.")
+
     meeting = db.query(Meeting).filter(Meeting.id == meeting_id).first()
     if not meeting:
         raise HTTPException(status_code=404, detail="Meeting not found")
 
-    # Check transcript exists
-    seg_count = db.query(TranscriptSegment).filter(
-        TranscriptSegment.meeting_id == meeting_id
-    ).count()
+    seg_count = db.query(TranscriptSegment).filter(TranscriptSegment.meeting_id == meeting_id).count()
     if seg_count == 0:
-        raise HTTPException(status_code=400, detail="No transcript found. Transcribe first.")
+        raise HTTPException(status_code=400, detail="No transcript found. Transcribe or record live audio first.")
 
-    background_tasks.add_task(_run_summarization, meeting_id, req.summary_type, req.language)
-    log_action(db, current_user.id, "SUMMARIZE", "meeting", meeting_id)
+    meeting.status = MeetingStatus.SUMMARIZING
+    db.commit()
+
+    background_tasks.add_task(_run_summarization, meeting_id, req.summary_type, req.language or meeting.language or "en")
+    log_action(db, current_user.id, "SUMMARIZE", "meeting", meeting_id, {"summary_type": req.summary_type})
     return {"detail": "Summarization started", "summary_type": req.summary_type}
 
 
@@ -109,12 +190,12 @@ async def get_summaries(
     meeting_id: str,
     summary_type: str = None,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    current_user: User = Depends(get_current_user),
 ):
     query = db.query(Summary).filter(Summary.meeting_id == meeting_id)
     if summary_type:
         query = query.filter(Summary.summary_type == summary_type)
-    summaries = query.all()
+    summaries = query.order_by(Summary.created_at.desc()).all()
     log_action(db, current_user.id, "READ", "summary", meeting_id)
     return [SummaryOut.model_validate(s) for s in summaries]
 
@@ -125,8 +206,12 @@ async def edit_summary(
     summary_id: str,
     edit: SummaryEdit,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    current_user: User = Depends(get_current_user),
 ):
+    role_val = current_user.role.value if hasattr(current_user.role, "value") else str(current_user.role)
+    if role_val == "leader":
+        raise HTTPException(status_code=403, detail="Public Leader role has read-only access.")
+
     summary = db.query(Summary).filter(
         Summary.id == summary_id, Summary.meeting_id == meeting_id
     ).first()

@@ -1,7 +1,7 @@
 'use client';
 import { useState, useEffect, useRef } from 'react';
 import { useRouter } from 'next/navigation';
-import api from '@/lib/api';
+import api, { getAuthToken } from '@/lib/api';
 import { 
   Video, Search, Plus, Clock, CheckCircle2, X, 
   Upload, Mic, Calendar, MapPin, Users, FileAudio,
@@ -38,20 +38,20 @@ export default function MeetingsPage() {
   const isReadOnly = currentUser?.role?.toLowerCase() === 'leader';
 
   useEffect(() => {
-    const token = typeof window !== 'undefined' ? localStorage.getItem('token') : null;
+    const token = getAuthToken();
     if (!token) {
-      router.push('/');
+      router.replace('/login');
       return;
     }
     api.getProfile().then(setCurrentUser).catch(() => {});
-  }, []);
+  }, [router]);
 
   useEffect(() => { loadMeetings(); }, [searchQuery, statusFilter]);
 
   const loadMeetings = async () => {
-    const token = typeof window !== 'undefined' ? localStorage.getItem('token') : null;
+    const token = getAuthToken();
     if (!token) {
-      router.push('/');
+      router.replace('/login');
       return;
     }
     setLoading(true);
@@ -60,7 +60,7 @@ export default function MeetingsPage() {
       setMeetings(results || []);
     } catch (e: any) { 
       if (e?.status === 401) {
-        router.push('/');
+        router.replace('/login');
         return;
       }
       console.error('Failed to load meetings:', e);
@@ -97,7 +97,7 @@ export default function MeetingsPage() {
 
       resetModal();
       loadMeetings();
-      router.push(`/meetings/${meeting.id}`);
+      router.push(createMode === 'start-meeting' ? `/meetings/${meeting.id}?live=1` : `/meetings/${meeting.id}`);
     } catch (err: any) {
       alert(err.message || 'Failed to create meeting');
     } finally {

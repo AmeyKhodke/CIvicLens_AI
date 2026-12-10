@@ -2,10 +2,34 @@
 
 const API_BASE = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000';
 
+export function getAuthToken(): string | null {
+  if (typeof window === 'undefined') return null;
+  // Clear legacy persistent token from localStorage so opening the app always requires login
+  if (localStorage.getItem('token')) {
+    localStorage.removeItem('token');
+  }
+  return sessionStorage.getItem('token');
+}
+
+export function setAuthToken(token: string): void {
+  if (typeof window === 'undefined') return;
+  localStorage.removeItem('token');
+  sessionStorage.setItem('token', token);
+  window.dispatchEvent(new Event('auth-change'));
+}
+
+export function clearAuthToken(): void {
+  if (typeof window === 'undefined') return;
+  localStorage.removeItem('token');
+  sessionStorage.removeItem('token');
+  window.dispatchEvent(new Event('auth-change'));
+}
+
 interface RequestOptions {
   method?: string;
   body?: any;
   headers?: Record<string, string>;
+  responseType?: 'json' | 'blob';
 }
 
 class ApiClient {
@@ -16,10 +40,7 @@ class ApiClient {
   }
 
   private getToken(): string | null {
-    if (typeof window !== 'undefined') {
-      return localStorage.getItem('token');
-    }
-    return null;
+    return getAuthToken();
   }
 
   private getHeaders(extra?: Record<string, string>): Record<string, string> {
@@ -63,10 +84,7 @@ class ApiClient {
 
     if (!response.ok) {
       if (response.status === 401 && endpoint !== '/auth/login') {
-        if (typeof window !== 'undefined') {
-          localStorage.removeItem('token');
-          window.dispatchEvent(new Event('auth-change'));
-        }
+        clearAuthToken();
       }
       const error = await response.json().catch(() => ({ detail: 'Request failed' }));
       const errorObj: any = new Error(error.detail || `HTTP ${response.status}`);
@@ -75,8 +93,22 @@ class ApiClient {
     }
 
     // Handle blob responses for file downloads
+    if (options.responseType === 'blob') {
+      return response.blob() as any;
+    }
     const contentType = response.headers.get('content-type');
-    if (contentType && (contentType.includes('pdf') || contentType.includes('octet') || contentType.includes('word'))) {
+    const contentDisposition = response.headers.get('content-disposition') || '';
+    if (
+      contentDisposition.includes('attachment') ||
+      (contentType &&
+        (contentType.includes('pdf') ||
+          contentType.includes('octet') ||
+          contentType.includes('word') ||
+          contentType.includes('audio') ||
+          contentType.includes('video') ||
+          contentType.includes('webm') ||
+          contentType.includes('text/csv')))
+    ) {
       return response.blob() as any;
     }
 
@@ -122,10 +154,7 @@ class ApiClient {
     } catch (e) {
       // Ignore network errors on logout
     } finally {
-      if (typeof window !== 'undefined') {
-        localStorage.removeItem('token');
-        window.dispatchEvent(new Event('auth-change'));
-      }
+      clearAuthToken();
     }
   }
 
@@ -224,9 +253,47 @@ class ApiClient {
     });
   }
 
-  // ── Transcription ──
+  async fetchMeetingAudio(meetingId: string) {
+    return this.request<Blob>(`/meetings/${meetingId}/audio`);
+  }
+
+  // ── Transcription & Live Recording ──
   async transcribe(meetingId: string) {
     return this.request<any>(`/meetings/${meetingId}/transcribe`, { method: 'POST' });
+  }
+
+  async startLiveRecording(meetingId: string, reset: boolean = false) {
+    return this.request<any>(`/meetings/${meetingId}/live/start?reset=${reset}`, { method: 'POST' });
+  }
+
+  async uploadLiveAudioChunk(
+    meetingId: string,
+    audioBlob: Blob,
+    offsetSeconds: number,
+    speaker: string = 'Speaker 1',
+    speakerLabel: string = 'SPEAKER_00'
+  ) {
+    const formData = new FormData();
+    formData.append('file', audioBlob, 'live_chunk.webm');
+    formData.append('offset_seconds', String(offsetSeconds));
+    formData.append('speaker', speaker);
+    formData.append('speaker_label', speakerLabel);
+    return this.request<any[]>(`/meetings/${meetingId}/live/chunk`, {
+      method: 'POST',
+      body: formData,
+    });
+  }
+
+  async stopLiveRecording(meetingId: string, masterBlob?: Blob | null, durationSeconds: number = 0) {
+    const formData = new FormData();
+    if (masterBlob && masterBlob.size > 0) {
+      formData.append('file', masterBlob, 'live_recording.webm');
+    }
+    formData.append('duration_seconds', String(Math.max(0, Math.round(durationSeconds))));
+    return this.request<any>(`/meetings/${meetingId}/live/stop`, {
+      method: 'POST',
+      body: formData,
+    });
   }
 
   async getTranscript(meetingId: string) {
@@ -237,6 +304,16 @@ class ApiClient {
     return this.request<any>(`/meetings/${meetingId}/speakers`, {
       method: 'PUT',
       body: { mappings },
+    });
+  }
+
+  async updateSegmentSpeaker(meetingId: string, segmentId: string, speaker: string, speakerLabel?: string) {
+    const formData = new FormData();
+    formData.append('speaker', speaker);
+    if (speakerLabel) formData.append('speaker_label', speakerLabel);
+    return this.request<any>(`/meetings/${meetingId}/segments/${segmentId}/speaker`, {
+      method: 'PUT',
+      body: formData,
     });
   }
 
@@ -359,6 +436,50 @@ class ApiClient {
   // ── Export ──
   async exportMeeting(meetingId: string, format: string = 'json') {
     return this.request<any>(`/meetings/${meetingId}/export?format=${format}`);
+  }
+
+  // ── Audit Trails (Admin Only) ──
+  async getAuditLogs(params?: {
+    user_id?: string;
+    action?: string;
+    resource_type?: string;
+    start_date?: string;
+    end_date?: string;
+    search?: string;
+    limit?: number;
+    offset?: number;
+  }) {
+    const cleanParams: Record<string, string> = {};
+    if (params?.user_id && params.user_id !== 'all') cleanParams.user_id = params.user_id;
+    if (params?.action && params.action !== 'all') cleanParams.action = params.action;
+    if (params?.resource_type && params.resource_type !== 'all') cleanParams.resource_type = params.resource_type;
+    if (params?.start_date) cleanParams.start_date = params.start_date;
+    if (params?.end_date) cleanParams.end_date = params.end_date;
+    if (params?.search?.trim()) cleanParams.search = params.search.trim();
+    if (params?.limit !== undefined) cleanParams.limit = String(params.limit);
+    if (params?.offset !== undefined) cleanParams.offset = String(params.offset);
+    const query = new URLSearchParams(cleanParams).toString();
+    return this.request<any>(`/audit-logs${query ? '?' + query : ''}`);
+  }
+
+  async exportAuditLogs(params?: {
+    format?: 'csv' | 'json';
+    user_id?: string;
+    action?: string;
+    resource_type?: string;
+    start_date?: string;
+    end_date?: string;
+    search?: string;
+  }) {
+    const cleanParams: Record<string, string> = { format: params?.format || 'csv' };
+    if (params?.user_id && params.user_id !== 'all') cleanParams.user_id = params.user_id;
+    if (params?.action && params.action !== 'all') cleanParams.action = params.action;
+    if (params?.resource_type && params.resource_type !== 'all') cleanParams.resource_type = params.resource_type;
+    if (params?.start_date) cleanParams.start_date = params.start_date;
+    if (params?.end_date) cleanParams.end_date = params.end_date;
+    if (params?.search?.trim()) cleanParams.search = params.search.trim();
+    const query = new URLSearchParams(cleanParams).toString();
+    return this.request<Blob>(`/audit-logs/export?${query}`, { responseType: 'blob' });
   }
 }
 

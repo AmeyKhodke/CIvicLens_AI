@@ -1,21 +1,30 @@
-"""Transcription router: trigger transcription, get transcript, map speakers."""
-from fastapi import APIRouter, Depends, HTTPException, BackgroundTasks
+"""Transcription router: batch transcription, live chunked recording/transcription, speaker mapping."""
+import os
+import shutil
+import uuid
+import logging
+from typing import List, Optional
+from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, HTTPException, UploadFile
 from sqlalchemy.orm import Session
-from typing import List
+
+from app.config import settings
 from app.database import get_db
-from app.models.models import Meeting, MeetingStatus, TranscriptSegment, User
-from app.schemas import TranscriptSegmentOut, SpeakerMapping
-from app.middleware.auth import get_current_user
 from app.middleware.audit import log_action
-from app.services.whisper_service import transcribe_audio
+from app.middleware.auth import get_current_user
+from app.models.models import Meeting, MeetingStatus, TranscriptSegment, User
+from app.schemas import SpeakerMapping, TranscriptSegmentOut
 from app.services.diarization_service import diarize_and_merge
+from app.services.whisper_service import transcribe_audio
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/meetings", tags=["Transcription"])
 
 
 async def _run_transcription(meeting_id: str, db_url: str):
-    """Background task: transcribe audio and store segments."""
+    """Background task: transcribe uploaded audio and store segments."""
     from app.database import SessionLocal
+
     db = SessionLocal()
     try:
         meeting = db.query(Meeting).filter(Meeting.id == meeting_id).first()
@@ -28,19 +37,18 @@ async def _run_transcription(meeting_id: str, db_url: str):
         # Step 1: Transcribe with Whisper
         raw_segments = await transcribe_audio(meeting.audio_file_path, meeting.language)
 
-        # Step 2: Speaker diarization (if available)
+        # Step 2: Speaker diarization (PyAnnote with turn-detection fallback)
         try:
             segments = await diarize_and_merge(meeting.audio_file_path, raw_segments)
         except Exception:
-            # If diarization fails, use raw segments with no speaker info
             segments = raw_segments
 
         # Step 3: Store segments
         for idx, seg in enumerate(segments):
             ts = TranscriptSegment(
                 meeting_id=meeting_id,
-                speaker=seg.get("speaker", "Unknown"),
-                speaker_label=seg.get("speaker_label", f"SPEAKER_{idx:02d}"),
+                speaker=seg.get("speaker", "Speaker 1"),
+                speaker_label=seg.get("speaker_label", "SPEAKER_00"),
                 text=seg.get("text", ""),
                 timestamp_start=seg.get("start"),
                 timestamp_end=seg.get("end"),
@@ -50,9 +58,8 @@ async def _run_transcription(meeting_id: str, db_url: str):
             db.add(ts)
 
         meeting.status = MeetingStatus.TRANSCRIBED
-        # Calculate duration from last segment
         if segments:
-            last_end = max(s.get("end", 0) for s in segments)
+            last_end = max((s.get("end") or 0) for s in segments)
             meeting.duration_seconds = int(last_end)
 
         db.commit()
@@ -66,20 +73,26 @@ async def _run_transcription(meeting_id: str, db_url: str):
         db.close()
 
 
+def _ensure_not_leader(user: User):
+    role_val = user.role.value if hasattr(user.role, "value") else str(user.role)
+    if role_val == "leader":
+        raise HTTPException(status_code=403, detail="Public Leader role has read-only access.")
+
+
 @router.post("/{meeting_id}/transcribe")
 async def trigger_transcription(
     meeting_id: str,
     background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    current_user: User = Depends(get_current_user),
 ):
+    _ensure_not_leader(current_user)
     meeting = db.query(Meeting).filter(Meeting.id == meeting_id).first()
     if not meeting:
         raise HTTPException(status_code=404, detail="Meeting not found")
     if not meeting.audio_file_path:
         raise HTTPException(status_code=400, detail="No audio file uploaded")
 
-    # Clear existing transcript if re-transcribing
     db.query(TranscriptSegment).filter(TranscriptSegment.meeting_id == meeting_id).delete()
     db.commit()
 
@@ -91,11 +104,227 @@ async def trigger_transcription(
     return {"detail": "Transcription started", "status": "transcribing"}
 
 
+# ── Live Recording & Live Chunked Transcription ──
+
+@router.post("/{meeting_id}/live/start")
+async def start_live_recording(
+    meeting_id: str,
+    reset: bool = False,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Mark meeting as actively recording live audio."""
+    _ensure_not_leader(current_user)
+    meeting = db.query(Meeting).filter(Meeting.id == meeting_id).first()
+    if not meeting:
+        raise HTTPException(status_code=404, detail="Meeting not found")
+
+    if reset:
+        db.query(TranscriptSegment).filter(TranscriptSegment.meeting_id == meeting_id).delete()
+        meeting.duration_seconds = 0
+
+    meeting.status = MeetingStatus.RECORDING
+    db.commit()
+    log_action(db, current_user.id, "LIVE_RECORDING_START", "meeting", meeting_id, {"reset": reset})
+    return {"detail": "Live recording started", "status": "recording"}
+
+
+@router.post("/{meeting_id}/live/chunk", response_model=List[TranscriptSegmentOut])
+async def transcribe_live_chunk(
+    meeting_id: str,
+    file: UploadFile = File(...),
+    offset_seconds: float = Form(0.0),
+    speaker: str = Form("Speaker 1"),
+    speaker_label: str = Form("SPEAKER_00"),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Receive a live audio slice from the browser, transcribe it via Whisper, and append segments."""
+    _ensure_not_leader(current_user)
+    meeting = db.query(Meeting).filter(Meeting.id == meeting_id).first()
+    if not meeting:
+        raise HTTPException(status_code=404, detail="Meeting not found")
+
+    chunk_dir = os.path.join(settings.upload_dir, meeting_id, "chunks")
+    os.makedirs(chunk_dir, exist_ok=True)
+    ext = os.path.splitext(file.filename or "chunk.webm")[1].lower() or ".webm"
+    chunk_path = os.path.join(chunk_dir, f"live_{uuid.uuid4().hex}{ext}")
+
+    content = await file.read()
+    if len(content) < 512:
+        return []
+
+    with open(chunk_path, "wb") as f:
+        f.write(content)
+
+    try:
+        raw_segments = await transcribe_audio(chunk_path, meeting.language or "en")
+    except Exception as exc:
+        logger.warning(f"Live chunk transcription error for meeting {meeting_id}: {exc}")
+        raise HTTPException(status_code=500, detail=f"Live transcription chunk failed: {str(exc)}")
+    finally:
+        if os.path.exists(chunk_path):
+            try:
+                os.remove(chunk_path)
+            except OSError:
+                pass
+
+    existing_count = (
+        db.query(TranscriptSegment)
+        .filter(TranscriptSegment.meeting_id == meeting_id)
+        .count()
+    )
+
+    added_rows: List[TranscriptSegment] = []
+    max_end = meeting.duration_seconds or 0
+
+    for seg in raw_segments:
+        text = (seg.get("text") or "").strip()
+        if not text:
+            continue
+
+        start_ts = round(offset_seconds + float(seg.get("start") or 0.0), 2)
+        end_ts = round(offset_seconds + float(seg.get("end") or 0.0), 2)
+        if end_ts <= start_ts:
+            end_ts = round(start_ts + 2.0, 2)
+
+        row = TranscriptSegment(
+            meeting_id=meeting_id,
+            speaker=speaker.strip() or "Speaker 1",
+            speaker_label=speaker_label.strip() or "SPEAKER_00",
+            text=text,
+            timestamp_start=start_ts,
+            timestamp_end=end_ts,
+            language=seg.get("language", meeting.language or "en"),
+            segment_index=existing_count + len(added_rows),
+        )
+        db.add(row)
+        added_rows.append(row)
+        if end_ts > max_end:
+            max_end = int(end_ts)
+
+    if max_end > (meeting.duration_seconds or 0):
+        meeting.duration_seconds = max_end
+
+    db.commit()
+    for row in added_rows:
+        db.refresh(row)
+
+    return [TranscriptSegmentOut.model_validate(r) for r in added_rows]
+
+
+@router.post("/{meeting_id}/live/stop")
+async def stop_live_recording(
+    meeting_id: str,
+    file: Optional[UploadFile] = File(None),
+    duration_seconds: int = Form(0),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Finalize live recording, optionally save master audio, and mark meeting as transcribed."""
+    _ensure_not_leader(current_user)
+    meeting = db.query(Meeting).filter(Meeting.id == meeting_id).first()
+    if not meeting:
+        raise HTTPException(status_code=404, detail="Meeting not found")
+
+    if file is not None:
+        upload_dir = os.path.join(settings.upload_dir, meeting_id)
+        os.makedirs(upload_dir, exist_ok=True)
+        ext = os.path.splitext(file.filename or "live_recording.webm")[1].lower() or ".webm"
+        master_filename = f"live_recording{ext}"
+        master_path = os.path.join(upload_dir, master_filename)
+        with open(master_path, "wb") as f:
+            shutil.copyfileobj(file.file, f)
+        meeting.audio_file_path = master_path
+        meeting.original_filename = master_filename
+
+    if duration_seconds and duration_seconds > (meeting.duration_seconds or 0):
+        meeting.duration_seconds = duration_seconds
+
+    segments = (
+        db.query(TranscriptSegment)
+        .filter(TranscriptSegment.meeting_id == meeting_id)
+        .order_by(TranscriptSegment.segment_index)
+        .all()
+    )
+
+    # Fallback: if live chunks captured 0 segments yet master audio was saved, transcribe master recording once
+    if len(segments) == 0 and meeting.audio_file_path and os.path.exists(meeting.audio_file_path):
+        try:
+            raw_segments = await transcribe_audio(meeting.audio_file_path, meeting.language or "en")
+            diarized = await diarize_and_merge(meeting.audio_file_path, raw_segments)
+            for idx, seg in enumerate(diarized):
+                text = (seg.get("text") or "").strip()
+                if not text:
+                    continue
+                row = TranscriptSegment(
+                    meeting_id=meeting_id,
+                    speaker=seg.get("speaker", "Speaker 1"),
+                    speaker_label=seg.get("speaker_label", "SPEAKER_00"),
+                    text=text,
+                    timestamp_start=seg.get("start"),
+                    timestamp_end=seg.get("end"),
+                    language=seg.get("language", meeting.language or "en"),
+                    segment_index=idx,
+                )
+                db.add(row)
+            db.commit()
+            segments = (
+                db.query(TranscriptSegment)
+                .filter(TranscriptSegment.meeting_id == meeting_id)
+                .order_by(TranscriptSegment.segment_index)
+                .all()
+            )
+        except Exception as exc:
+            logger.warning(f"Master recording fallback transcription note for {meeting_id}: {exc}")
+
+    # If user didn't manually toggle speakers during live capture, run speaker diarization automatically
+    unique_labels = {s.speaker_label for s in segments if s.speaker_label}
+    if len(segments) > 1 and unique_labels == {"SPEAKER_00"} and meeting.audio_file_path:
+        try:
+            raw_dicts = [
+                {
+                    "text": s.text,
+                    "start": s.timestamp_start or 0.0,
+                    "end": s.timestamp_end or (s.timestamp_start or 0.0),
+                    "speaker": s.speaker,
+                    "speaker_label": s.speaker_label,
+                }
+                for s in segments
+            ]
+            diarized = await diarize_and_merge(meeting.audio_file_path, raw_dicts)
+            for row, d in zip(segments, diarized):
+                row.speaker_label = d.get("speaker_label", row.speaker_label)
+                row.speaker = d.get("speaker", row.speaker)
+        except Exception as exc:
+            logger.warning(f"Post-live speaker diarization skipped for {meeting_id}: {exc}")
+
+    seg_count = len(segments)
+    meeting.status = MeetingStatus.TRANSCRIBED if seg_count > 0 else (
+        MeetingStatus.UPLOADED if meeting.audio_file_path else MeetingStatus.SCHEDULED
+    )
+    db.commit()
+    log_action(
+        db,
+        current_user.id,
+        "LIVE_RECORDING_STOP",
+        "meeting",
+        meeting_id,
+        {"segments": seg_count, "duration_seconds": meeting.duration_seconds},
+    )
+    return {
+        "detail": "Live recording finalized",
+        "status": meeting.status.value,
+        "segments_count": seg_count,
+        "duration_seconds": meeting.duration_seconds,
+    }
+
+
 @router.get("/{meeting_id}/transcript", response_model=List[TranscriptSegmentOut])
 async def get_transcript(
     meeting_id: str,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    current_user: User = Depends(get_current_user),
 ):
     meeting = db.query(Meeting).filter(Meeting.id == meeting_id).first()
     if not meeting:
@@ -116,9 +345,10 @@ async def map_speakers(
     meeting_id: str,
     mapping: SpeakerMapping,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    current_user: User = Depends(get_current_user),
 ):
-    """Map speaker labels to real names (e.g. SPEAKER_00 → 'Minister Sharma')."""
+    """Map speaker labels to real names (e.g. SPEAKER_00 -> 'Minister Sharma')."""
+    _ensure_not_leader(current_user)
     segments = (
         db.query(TranscriptSegment)
         .filter(TranscriptSegment.meeting_id == meeting_id)
@@ -134,6 +364,33 @@ async def map_speakers(
             updated += 1
 
     db.commit()
-    log_action(db, current_user.id, "UPDATE_SPEAKERS", "transcript", meeting_id,
-               {"mappings": mapping.mappings})
+    log_action(db, current_user.id, "UPDATE_SPEAKERS", "transcript", meeting_id, {"mappings": mapping.mappings})
     return {"detail": f"Updated {updated} segments with speaker names"}
+
+
+@router.put("/{meeting_id}/segments/{segment_id}/speaker", response_model=TranscriptSegmentOut)
+async def update_segment_speaker(
+    meeting_id: str,
+    segment_id: str,
+    speaker: str = Form(...),
+    speaker_label: Optional[str] = Form(None),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Reassign a single transcript segment's speaker name."""
+    _ensure_not_leader(current_user)
+    seg = (
+        db.query(TranscriptSegment)
+        .filter(TranscriptSegment.id == segment_id, TranscriptSegment.meeting_id == meeting_id)
+        .first()
+    )
+    if not seg:
+        raise HTTPException(status_code=404, detail="Transcript segment not found")
+
+    seg.speaker = speaker.strip() or seg.speaker
+    if speaker_label is not None and speaker_label.strip():
+        seg.speaker_label = speaker_label.strip()
+    db.commit()
+    db.refresh(seg)
+    log_action(db, current_user.id, "UPDATE_SEGMENT_SPEAKER", "transcript", segment_id, {"speaker": seg.speaker})
+    return TranscriptSegmentOut.model_validate(seg)
