@@ -305,12 +305,18 @@ class ApiClient {
     });
   }
 
-  async stopLiveRecording(meetingId: string, masterBlob?: Blob | null, durationSeconds: number = 0) {
+  async stopLiveRecording(
+    meetingId: string,
+    masterBlob?: Blob | null,
+    durationSeconds: number = 0,
+    baselineSegmentCount: number = 0
+  ) {
     const formData = new FormData();
     if (masterBlob && masterBlob.size > 0) {
       formData.append('file', masterBlob, 'live_recording.webm');
     }
     formData.append('duration_seconds', String(Math.max(0, Math.round(durationSeconds))));
+    formData.append('baseline_segment_count', String(Math.max(0, Math.round(baselineSegmentCount))));
     return this.request<any>(`/meetings/${meetingId}/live/stop`, {
       method: 'POST',
       body: formData,

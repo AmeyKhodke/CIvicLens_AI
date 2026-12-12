@@ -91,6 +91,8 @@ export default function MeetingDetail() {
   const pausedRef = useRef(false);
   const elapsedRef = useRef(0);
   const chunkStartOffsetRef = useRef(0);
+  const chunkUploadQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const sessionBaselineSegmentsRef = useRef(0);
   const activeSpeakerRef = useRef({ label: 'SPEAKER_00', name: 'Speaker 1' });
   const transcriptEndRef = useRef<HTMLDivElement>(null);
 
@@ -344,7 +346,7 @@ export default function MeetingDetail() {
         }
       };
 
-      rec.onstop = async () => {
+      rec.onstop = () => {
         if (localParts.length === 0) return;
         const chunkBlob = new Blob(localParts, { type: mimeType || 'audio/webm' });
         if (chunkBlob.size < 1024) return;
@@ -356,30 +358,42 @@ export default function MeetingDetail() {
 
         const { name: spkName, label: spkLabel } = activeSpeakerRef.current;
         setTranscribingChunks(c => c + 1);
-        try {
-          const added = await api.uploadLiveAudioChunk(meetingId, chunkBlob, offsetForThisChunk, spkName, spkLabel);
-          if (added && added.length > 0) {
-            setTranscript(prev => {
-              const seen = new Set(prev.map(p => p.id));
-              const fresh = added.filter(a => !seen.has(a.id));
-              const merged = [...prev, ...fresh];
-              const speakerLabels = new Set(merged.map((s: any) => s.speaker_label).filter(Boolean));
-              setSpeakerMappings(curr => {
-                const copy = { ...curr };
-                speakerLabels.forEach((lbl: any) => {
-                  if (!(lbl in copy)) copy[lbl] = '';
+
+        // Serialize chunk uploads so earlier speech never lands after later chunks
+        chunkUploadQueueRef.current = chunkUploadQueueRef.current
+          .then(async () => {
+            try {
+              const added = await api.uploadLiveAudioChunk(meetingId, chunkBlob, offsetForThisChunk, spkName, spkLabel);
+              if (added && added.length > 0) {
+                setTranscript(prev => {
+                  const seen = new Set(prev.map(p => p.id));
+                  const fresh = added.filter(a => !seen.has(a.id));
+                  const merged = [...prev, ...fresh].sort(
+                    (a: any, b: any) =>
+                      (Number(a.timestamp_start ?? 0) - Number(b.timestamp_start ?? 0)) ||
+                      (Number(a.segment_index ?? 0) - Number(b.segment_index ?? 0))
+                  );
+                  const speakerLabels = new Set(merged.map((s: any) => s.speaker_label).filter(Boolean));
+                  setSpeakerMappings(curr => {
+                    const copy = { ...curr };
+                    speakerLabels.forEach((lbl: any) => {
+                      if (!(lbl in copy)) copy[lbl] = '';
+                    });
+                    return copy;
+                  });
+                  return merged;
                 });
-                return copy;
-              });
-              return merged;
-            });
-          }
-        } catch (err: any) {
-          console.warn('Live chunk transcription warning:', err);
-          setLiveError(err.message || 'Chunk transcription error — continuing capture');
-        } finally {
-          setTranscribingChunks(c => Math.max(0, c - 1));
-        }
+              }
+            } catch (err: any) {
+              console.warn('Live chunk transcription warning:', err);
+              setLiveError(err.message || 'Chunk transcription error — continuing capture');
+            } finally {
+              setTranscribingChunks(c => Math.max(0, c - 1));
+            }
+          })
+          .catch(() => {
+            setTranscribingChunks(c => Math.max(0, c - 1));
+          });
       };
 
       chunkRecorderRef.current = rec;
@@ -563,6 +577,8 @@ export default function MeetingDetail() {
       if (shouldReset) {
         setTranscript([]);
       }
+      sessionBaselineSegmentsRef.current = shouldReset ? 0 : transcript.length;
+      chunkUploadQueueRef.current = Promise.resolve();
 
       await api.startLiveRecording(meetingId, shouldReset);
       setMeeting((m: any) => (m ? { ...m, status: 'recording' } : m));
@@ -603,7 +619,7 @@ export default function MeetingDetail() {
         }
       }, 1000);
 
-      // Start initial chunk & rotate every 6.5s so every chunk has a valid WebM container header
+      // Start initial chunk & rotate every 8.5s so every chunk has a valid WebM container header and fuller sentences
       launchSegmentRecorder(rawStream, mimeType);
       chunkIntervalRef.current = setInterval(() => {
         if (!recordingActiveRef.current || pausedRef.current) return;
@@ -612,7 +628,7 @@ export default function MeetingDetail() {
           curr.stop();
         }
         launchSegmentRecorder(rawStream, mimeType);
-      }, 6500);
+      }, 8500);
     } catch (err: any) {
       cleanupLiveResources();
       setIsRecording(false);
@@ -697,6 +713,8 @@ export default function MeetingDetail() {
 
     try {
       const [, masterBlob] = await Promise.all([stopChunkPromise, stopMasterPromise]);
+      // Drain any pending sequential chunk uploads before authoritative master finalization
+      await chunkUploadQueueRef.current;
       if (mediaStreamRef.current) {
         mediaStreamRef.current.getTracks().forEach(t => t.stop());
         mediaStreamRef.current = null;
@@ -720,7 +738,12 @@ export default function MeetingDetail() {
         mixCtxRef.current = null;
       }
 
-      const stopResult = await api.stopLiveRecording(meetingId, masterBlob, elapsedRef.current);
+      const stopResult = await api.stopLiveRecording(
+        meetingId,
+        masterBlob,
+        elapsedRef.current,
+        sessionBaselineSegmentsRef.current
+      );
       await loadMeetingData();
 
       // Auto-generate structured Minutes of Meeting & Action Items right after live capture finishes
@@ -778,6 +801,7 @@ export default function MeetingDetail() {
   };
 
   const handleSummarize = async (type: string = 'detailed', langOverride?: string) => {
+    if (meeting?.status === 'summarizing') return;
     try {
       const targetLang = langOverride || meeting?.language || 'en';
       await api.summarize(meetingId, type, targetLang);

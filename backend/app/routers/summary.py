@@ -124,15 +124,35 @@ async def _run_summarization(meeting_id: str, summary_type: str, language: str):
         )
 
         structured = result.get("structured", {})
+        target_type = SummaryType(summary_type)
 
-        summary = Summary(
-            meeting_id=meeting_id,
-            summary_type=SummaryType(summary_type),
-            language=language,
-            content=structured,
-            raw_text=result.get("raw_text", ""),
+        # Update existing un-finalized summary of the same type instead of stacking duplicate pills
+        existing_list = (
+            db.query(Summary)
+            .filter(
+                Summary.meeting_id == meeting_id,
+                Summary.summary_type == target_type,
+                Summary.is_finalized == False,  # noqa: E712
+            )
+            .order_by(Summary.created_at.desc())
+            .all()
         )
-        db.add(summary)
+        if existing_list:
+            summary = existing_list[0]
+            summary.language = language
+            summary.content = structured
+            summary.raw_text = result.get("raw_text", "")
+            for stale in existing_list[1:]:
+                db.delete(stale)
+        else:
+            summary = Summary(
+                meeting_id=meeting_id,
+                summary_type=target_type,
+                language=language,
+                content=structured,
+                raw_text=result.get("raw_text", ""),
+            )
+            db.add(summary)
 
         # Persist extracted action items to action_items table
         _sync_action_items(db, meeting_id, structured.get("action_items", []))
@@ -176,6 +196,9 @@ async def trigger_summarization(
     seg_count = db.query(TranscriptSegment).filter(TranscriptSegment.meeting_id == meeting_id).count()
     if seg_count == 0:
         raise HTTPException(status_code=400, detail="No transcript found. Transcribe or record live audio first.")
+
+    if meeting.status == MeetingStatus.SUMMARIZING:
+        return {"detail": "Summarization already in progress", "summary_type": req.summary_type}
 
     meeting.status = MeetingStatus.SUMMARIZING
     db.commit()

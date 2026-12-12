@@ -130,6 +130,39 @@ async def start_live_recording(
     return {"detail": "Live recording started", "status": "recording"}
 
 
+def _resequence_segments(db: Session, meeting_id: str) -> List[TranscriptSegment]:
+    """Ensure DB segment_index matches chronological audio timestamp order."""
+    rows = (
+        db.query(TranscriptSegment)
+        .filter(TranscriptSegment.meeting_id == meeting_id)
+        .all()
+    )
+    rows.sort(
+        key=lambda r: (
+            float(r.timestamp_start) if r.timestamp_start is not None else 0.0,
+            float(r.timestamp_end) if r.timestamp_end is not None else 0.0,
+            int(r.segment_index) if r.segment_index is not None else 0,
+        )
+    )
+    for idx, row in enumerate(rows):
+        row.segment_index = idx
+    return rows
+
+
+def _match_manual_speaker(
+    start_ts: float,
+    end_ts: float,
+    session_segments: List[TranscriptSegment],
+) -> tuple[str, str]:
+    """Match an authoritative segment timestamp to user-selected manual speaker labels."""
+    mid = (start_ts + end_ts) / 2.0
+    best = min(
+        session_segments,
+        key=lambda s: abs((((s.timestamp_start or 0.0) + (s.timestamp_end or s.timestamp_start or 0.0)) / 2.0) - mid),
+    )
+    return best.speaker or "Speaker 1", best.speaker_label or "SPEAKER_00"
+
+
 @router.post("/{meeting_id}/live/chunk", response_model=List[TranscriptSegmentOut])
 async def transcribe_live_chunk(
     meeting_id: str,
@@ -181,7 +214,7 @@ async def transcribe_live_chunk(
 
     for seg in raw_segments:
         text = (seg.get("text") or "").strip()
-        if not text:
+        if not text or not any(ch.isalnum() for ch in text):
             continue
 
         start_ts = round(offset_seconds + float(seg.get("start") or 0.0), 2)
@@ -204,6 +237,10 @@ async def transcribe_live_chunk(
         if end_ts > max_end:
             max_end = int(end_ts)
 
+    if added_rows:
+        db.flush()
+        _resequence_segments(db, meeting_id)
+
     if max_end > (meeting.duration_seconds or 0):
         meeting.duration_seconds = max_end
 
@@ -219,6 +256,7 @@ async def stop_live_recording(
     meeting_id: str,
     file: Optional[UploadFile] = File(None),
     duration_seconds: int = Form(0),
+    baseline_segment_count: int = Form(0),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
@@ -276,63 +314,104 @@ async def stop_live_recording(
     if duration_seconds and duration_seconds > (meeting.duration_seconds or 0):
         meeting.duration_seconds = duration_seconds
 
-    segments = (
-        db.query(TranscriptSegment)
-        .filter(TranscriptSegment.meeting_id == meeting_id)
-        .order_by(TranscriptSegment.segment_index)
-        .all()
-    )
+    segments = _resequence_segments(db, meeting_id)
+    baseline_idx = max(0, min(baseline_segment_count, len(segments)))
+    prior_segments = segments[:baseline_idx]
+    session_segments = segments[baseline_idx:]
+    time_offset = 0.0
+    if prior_segments:
+        time_offset = max(float(s.timestamp_end or s.timestamp_start or 0.0) for s in prior_segments)
 
-    # Fallback: if live chunks captured 0 segments yet master audio was saved, transcribe master recording once
-    if len(segments) == 0 and meeting.audio_file_path and os.path.exists(meeting.audio_file_path):
+    # Authoritatively re-transcribe the unbroken master recording so words aren't clipped across live chunk boundaries
+    # and timestamps align cleanly with the saved audio timeline (falling back to live chunks if master fails).
+    retranscribed_ok = False
+    if meeting.audio_file_path and os.path.exists(meeting.audio_file_path) and os.path.getsize(meeting.audio_file_path) > 1024:
         try:
             raw_segments = await transcribe_audio(meeting.audio_file_path, meeting.language or "en")
-            diarized = await diarize_and_merge(meeting.audio_file_path, raw_segments)
-            for idx, seg in enumerate(diarized):
-                text = (seg.get("text") or "").strip()
-                if not text:
-                    continue
-                row = TranscriptSegment(
-                    meeting_id=meeting_id,
-                    speaker=seg.get("speaker", "Speaker 1"),
-                    speaker_label=seg.get("speaker_label", "SPEAKER_00"),
-                    text=text,
-                    timestamp_start=seg.get("start"),
-                    timestamp_end=seg.get("end"),
-                    language=seg.get("language", meeting.language or "en"),
-                    segment_index=idx,
-                )
-                db.add(row)
-            db.commit()
-            segments = (
-                db.query(TranscriptSegment)
-                .filter(TranscriptSegment.meeting_id == meeting_id)
-                .order_by(TranscriptSegment.segment_index)
-                .all()
-            )
-        except Exception as exc:
-            logger.warning(f"Master recording fallback transcription note for {meeting_id}: {exc}")
-
-    # If user didn't manually toggle speakers during live capture, run speaker diarization automatically
-    unique_labels = {s.speaker_label for s in segments if s.speaker_label}
-    if len(segments) > 1 and unique_labels == {"SPEAKER_00"} and meeting.audio_file_path:
-        try:
-            raw_dicts = [
-                {
-                    "text": s.text,
-                    "start": s.timestamp_start or 0.0,
-                    "end": s.timestamp_end or (s.timestamp_start or 0.0),
-                    "speaker": s.speaker,
-                    "speaker_label": s.speaker_label,
-                }
-                for s in segments
+            clean_raw = [
+                seg for seg in raw_segments
+                if (seg.get("text") or "").strip() and any(ch.isalnum() for ch in (seg.get("text") or ""))
             ]
-            diarized = await diarize_and_merge(meeting.audio_file_path, raw_dicts)
-            for row, d in zip(segments, diarized):
-                row.speaker_label = d.get("speaker_label", row.speaker_label)
-                row.speaker = d.get("speaker", row.speaker)
+            if clean_raw:
+                session_speakers = {
+                    (s.speaker_label or "SPEAKER_00", s.speaker or "Speaker 1")
+                    for s in session_segments
+                }
+                multi_manual_speakers = len(session_speakers) > 1
+                diarized = clean_raw if multi_manual_speakers else await diarize_and_merge(meeting.audio_file_path, clean_raw)
+                diarized_labels = {d.get("speaker_label") for d in diarized if d.get("speaker_label")}
+                single_custom_speaker = (
+                    next(iter(session_speakers))
+                    if len(session_speakers) == 1 and next(iter(session_speakers))[1] != "Speaker 1"
+                    else None
+                )
+
+                for old_seg in session_segments:
+                    db.delete(old_seg)
+                db.flush()
+
+                new_rows: List[TranscriptSegment] = []
+                for idx, seg in enumerate(diarized):
+                    text = (seg.get("text") or "").strip()
+                    if not text:
+                        continue
+                    s_start = round(time_offset + float(seg.get("start") or 0.0), 2)
+                    s_end = round(time_offset + float(seg.get("end") or 0.0), 2)
+                    if s_end <= s_start:
+                        s_end = round(s_start + 1.0, 2)
+
+                    if multi_manual_speakers and session_segments:
+                        spk_name, spk_label = _match_manual_speaker(s_start, s_end, session_segments)
+                    elif single_custom_speaker and len(diarized_labels) <= 1:
+                        spk_label, spk_name = single_custom_speaker
+                    else:
+                        spk_name = seg.get("speaker", "Speaker 1")
+                        spk_label = seg.get("speaker_label", "SPEAKER_00")
+
+                    row = TranscriptSegment(
+                        meeting_id=meeting_id,
+                        speaker=spk_name,
+                        speaker_label=spk_label,
+                        text=text,
+                        timestamp_start=s_start,
+                        timestamp_end=s_end,
+                        language=seg.get("language", meeting.language or "en"),
+                        segment_index=baseline_idx + idx,
+                    )
+                    db.add(row)
+                    new_rows.append(row)
+
+                db.flush()
+                segments = _resequence_segments(db, meeting_id)
+                if new_rows:
+                    max_master_end = max(int(r.timestamp_end or 0) for r in new_rows)
+                    if max_master_end > (meeting.duration_seconds or 0):
+                        meeting.duration_seconds = max_master_end
+                retranscribed_ok = len(new_rows) > 0
         except Exception as exc:
-            logger.warning(f"Post-live speaker diarization skipped for {meeting_id}: {exc}")
+            logger.warning(f"Master audio re-transcription fallback to live chunks for {meeting_id}: {exc}")
+
+    # Fallback: if master re-transcription didn't run or failed, run speaker diarization on live chunks
+    if not retranscribed_ok:
+        unique_labels = {s.speaker_label for s in session_segments if s.speaker_label}
+        if len(session_segments) > 1 and unique_labels == {"SPEAKER_00"} and meeting.audio_file_path:
+            try:
+                raw_dicts = [
+                    {
+                        "text": s.text,
+                        "start": s.timestamp_start or 0.0,
+                        "end": s.timestamp_end or (s.timestamp_start or 0.0),
+                        "speaker": s.speaker,
+                        "speaker_label": s.speaker_label,
+                    }
+                    for s in session_segments
+                ]
+                diarized = await diarize_and_merge(meeting.audio_file_path, raw_dicts)
+                for row, d in zip(session_segments, diarized):
+                    row.speaker_label = d.get("speaker_label", row.speaker_label)
+                    row.speaker = d.get("speaker", row.speaker)
+            except Exception as exc:
+                logger.warning(f"Post-live speaker diarization skipped for {meeting_id}: {exc}")
 
     seg_count = len(segments)
     meeting.status = MeetingStatus.TRANSCRIBED if seg_count > 0 else (
@@ -368,7 +447,7 @@ async def get_transcript(
     segments = (
         db.query(TranscriptSegment)
         .filter(TranscriptSegment.meeting_id == meeting_id)
-        .order_by(TranscriptSegment.segment_index)
+        .order_by(TranscriptSegment.timestamp_start.asc(), TranscriptSegment.segment_index.asc())
         .all()
     )
     log_action(db, current_user.id, "READ", "transcript", meeting_id)
